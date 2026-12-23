@@ -19,7 +19,7 @@
              dus de hele balk is de mailto-link. -->
         <nldd-status-bar
           variant="warning"
-          text="Dit is een bètaversie van dit hulpmiddel. Vragen of feedback? innovatiemanagamentfinancien@minfin.nl"
+          text="Dit is een bètaversie van dit hulpmiddel. Vragen of feedback? innovatiemanagementfinancien@minfin.nl"
           href="mailto:innovatiemanagementfinancien@minfin.nl">
         </nldd-status-bar>
         <nldd-top-navigation-bar
@@ -112,7 +112,23 @@
       <nldd-simple-section id="screen-grafiek" width="1280px" hidden>
         <nldd-container layout="stack" gap="24">
           <div id="graph-freshness"></div>
-          <div id="kpi-row" class="kv-kpi-row"></div>
+          <div class="kv-kpi-row">
+            <!-- Vaste markup, geen onderdeel van #kpi-row: die wordt bij elke
+                 wijziging opnieuw gevuld en zou focus en invoer wissen. -->
+            <nldd-card id="target-card" hidden>
+              <nldd-container padding="24" gap="4">
+                <nldd-form-field id="target-field" label="Maanddoel (€)">
+                  <nldd-text-field id="target-amount" keyboard="decimal" autocomplete="off"
+                                   error-message="target-error"></nldd-text-field>
+                  <nldd-form-field-error-text id="target-error"></nldd-form-field-error-text>
+                </nldd-form-field>
+                <nldd-text id="target-static-label" size="sm" color="secondary" hidden></nldd-text>
+                <nldd-text id="target-static" size="lg" weight="bold" class="kv-kpi__value" hidden></nldd-text>
+                <nldd-text id="target-note" size="xs" color="secondary"></nldd-text>
+              </nldd-container>
+            </nldd-card>
+            <div id="kpi-row"></div>
+          </div>
 
           <nldd-card id="totals-panel" hidden></nldd-card>
 
@@ -226,29 +242,10 @@
                              class="kv-field-help"></nldd-text>
                 </div>
 
-                <nldd-form-section text="Maanddoel">
-                  <nldd-container layout="stack" gap="16">
-                    <nldd-text id="target-help" size="xs" color="secondary"></nldd-text>
-                    <nldd-form-field id="target-this-field" label="Maanddoel deze maand (€)">
-                      <nldd-text-field id="target-this" size="sm" keyboard="decimal" autocomplete="off"
-                                       error-message="target-this-error"></nldd-text-field>
-                      <nldd-form-field-error-text id="target-this-error"></nldd-form-field-error-text>
-                    </nldd-form-field>
-                    <nldd-form-field id="margin-this-field" label="Marge deze maand (± %)">
-                      <nldd-number-field id="margin-this" size="sm" min="0" max="50" step="1" value="0"
-                                         width="full"></nldd-number-field>
-                    </nldd-form-field>
-                    <nldd-form-field id="target-next-field" label="Maanddoel volgende maand (€)">
-                      <nldd-text-field id="target-next" size="sm" keyboard="decimal" autocomplete="off"
-                                       error-message="target-next-error"></nldd-text-field>
-                      <nldd-form-field-error-text id="target-next-error"></nldd-form-field-error-text>
-                    </nldd-form-field>
-                    <nldd-form-field id="margin-next-field" label="Marge volgende maand (± %)">
-                      <nldd-number-field id="margin-next" size="sm" min="0" max="50" step="1" value="0"
-                                         width="full"></nldd-number-field>
-                    </nldd-form-field>
-                  </nldd-container>
-                </nldd-form-section>
+                <nldd-form-field id="margin-field" label="Marge maanddoel (± %)">
+                  <nldd-number-field id="target-margin" size="sm" min="0" max="50" step="1" value="0"
+                                     width="full"></nldd-number-field>
+                </nldd-form-field>
 
                 <nldd-form-section text="Weergave">
                   <nldd-switch-field id="toggle-next-month" label="Volgende maand tonen" checked></nldd-switch-field>

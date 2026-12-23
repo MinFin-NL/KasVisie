@@ -18,8 +18,8 @@ Docker-container.
      Shift = 10%, Enter = exacte invoer, Delete = wissen). De andere dagen
      van de maand verdelen het verschil; zonder maanddoel bewegen latere dagen mee met
      een uitdovende factor;
-   - **maanddoel**: vooringevuld met het maandtotaal dat het model verwacht; vul een
-     eigen bedrag in en het model verdeelt dat over de dagen; zie hieronder;
+   - **maanddoel** voor deze maand, linksboven in de eerste tegel: vooringevuld met het
+     maandtotaal dat het model verwacht; vul een eigen bedrag in en het model verdeelt dat over de dagen; zie hieronder;
    - **scenario's**: meerdere varianten naast elkaar, elk met eigen
      bijstellingen en een eigen toekomstpad, samen in de grafiek;
    - export naar CSV of Excel van de hele prognoseperiode, met een kolom per
@@ -55,6 +55,8 @@ het binnenkomt:
 
     dagbedrag = (maanddoel − al ontvangen) × aandeel / som van de aandelen
 
+- **Alleen deze maand.** Het doel is in te vullen in de tegel linksboven, de marge in de
+  zijbalk. De volgende maand volgt altijd het voorstel van het model.
 - **Voorstel.** Het veld is vooringevuld met het totaal dat het dagmodel verwacht. De
   marge daarbij is de gemeten fout van die maandtotalen (80%), naar rato van wat nog
   moet binnenkomen. Bij een eigen bedrag begint de marge op 0. Leegmaken zet het

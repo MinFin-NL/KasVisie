@@ -132,10 +132,6 @@ import KVChart from "./chart.js";
     return /^\d+(\.\d+)?$/.test(t) ? round2(Number(t)) : null;
   }
 
-  const TARGET_SLOTS = ["this", "next"];
-  const TARGET_HELP = "Vooringevuld met wat het model voor de hele maand verwacht, inclusief " +
-    "wat al ontvangen is. Vul een eigen bedrag in als je dat beter weet; het model verdeelt het " +
-    "over de dagen. Maak het veld leeg om het voorstel terug te zetten.";
   const fmtTarget = (v) => v.toLocaleString("nl-NL", { maximumFractionDigits: 2 });
 
   const HINT_START = "Klik een prognosepunt aan voor een exacte waarde, of sleep het omhoog of " +
@@ -350,7 +346,7 @@ import KVChart from "./chart.js";
   /* ── Scherm 2: prognose ────────────────────────────────── */
   const graphScreen = {
     cache: {}, // model + maanddoelen -> forecast-respons
-    targets: { this: { amount: null, margin: null }, next: { amount: null, margin: null } },
+    target: { amount: null, margin: null }, // eigen maanddoel voor deze maand
     renderSeq: 0,
     scenarios: [], // [{id, name, color, adjustments: {datum: waarde}}]
     activeId: null,
@@ -370,7 +366,7 @@ import KVChart from "./chart.js";
       // Een doel hoort bij de maanden van de oude dataset.
       this.lastForecast = null;
       this.suggestions = null;
-      this.resetTargets();
+      this.resetTarget();
       this.closeEditor();
     },
 
@@ -480,29 +476,30 @@ import KVChart from "./chart.js";
       };
     },
 
-    /* ── Maanddoelen ──────────────────────────────────────────
-       Vooringevuld met wat het model zelf verwacht. null betekent: volg dat
-       voorstel. De marge van het voorstel is de gemeten fout van het model; bij
-       een eigen bedrag kent alleen de gebruiker de onzekerheid, dus dan 0.
-       Eén doel per maand, voor alle scenario's samen: het is het uitgangspunt
-       van de prognose, de scenario's zijn de afwijkingen daarop. */
-    resetTargets() {
-      this.targets = { this: { amount: null, margin: null }, next: { amount: null, margin: null } };
-      for (const slot of TARGET_SLOTS) {
-        $(`#target-${slot}`).value = "";
-        this.targetError(slot, null);
-      }
+    /* ── Maanddoel ────────────────────────────────────────────
+       Alleen voor deze maand in te vullen, in de eerste tegel; de volgende
+       maand volgt altijd het voorstel van het model. Vooringevuld met wat het
+       model zelf verwacht; null betekent: volg dat voorstel. De marge van het
+       voorstel is de gemeten fout van het model; bij een eigen bedrag kent
+       alleen de gebruiker de onzekerheid, dus dan 0.
+       Eén doel voor alle scenario's samen: het is het uitgangspunt van de
+       prognose, de scenario's zijn de afwijkingen daarop. */
+    resetTarget() {
+      this.target = { amount: null, margin: null };
+      $("#target-card").hidden = true; // tot de nieuwe prognose er is
+      $("#target-amount").value = "";
+      this.targetError(null);
     },
 
-    targetError(slot, message) {
-      $(`#target-${slot}-error`).textContent = message || "";
-      $(`#target-${slot}`).invalid = Boolean(message);
+    targetError(message) {
+      $("#target-error").textContent = message || "";
+      $("#target-amount").invalid = Boolean(message);
     },
 
     // Wat er nu geldt: het eigen bedrag, of anders het voorstel van het model.
-    effectiveTarget(slot) {
-      const t = this.targets[slot];
-      const suggestion = (this.suggestions || {})[slot];
+    effectiveTarget() {
+      const t = this.target;
+      const suggestion = (this.suggestions || {}).this;
       if (t.amount == null && !suggestion) return null;
       return {
         amount: t.amount ?? suggestion.amount,
@@ -512,10 +509,10 @@ import KVChart from "./chart.js";
 
     targetPayload() {
       const out = {};
-      for (const slot of TARGET_SLOTS) {
-        const t = this.effectiveTarget(slot);
-        if (t) out[slot] = t;
-      }
+      const current = this.effectiveTarget();
+      const next = (this.suggestions || {}).next;
+      if (current) out.this = current;
+      if (next) out.next = { amount: next.amount, margin: next.marginPct };
       return out;
     },
 
@@ -529,31 +526,30 @@ import KVChart from "./chart.js";
       return q.toString();
     },
 
-    commitTarget(slot) {
-      const field = $(`#target-${slot}`);
-      const text = String(field.value || "").trim();
-      const t = this.targets[slot];
+    commitTarget() {
+      const text = String($("#target-amount").value || "").trim();
+      const t = this.target;
       if (!text) {
         // Leeg: terug naar het voorstel; het veld wordt bij het tekenen gevuld.
-        this.targetError(slot, null);
+        this.targetError(null);
         t.amount = null;
         t.margin = null;
       } else {
         const amount = parseAmount(text);
         const fc = this.lastForecast;
         const received = fc ? fc.days
-          .filter((d) => (d.date.slice(0, 7) === fc.thisMonth) === (slot === "this"))
+          .filter((d) => d.date.slice(0, 7) === fc.thisMonth)
           .reduce((acc, d) => acc + (d.actual || 0), 0) : 0;
         let error = null;
         if (amount == null || amount <= 0) error = "Vul een bedrag groter dan nul in, bijvoorbeeld 12.500.000.";
         else if (amount < round2(received)) {
           error = `Er is deze maand al ${fmtMoney(received)} ontvangen. Vul een hoger bedrag in.`;
         }
-        this.targetError(slot, error);
+        this.targetError(error);
         // Bij een fout blijft het vorige geldige doel staan; de melding zegt
         // waarom de grafiek niet meebeweegt.
         if (error) return;
-        const suggestion = (this.suggestions || {})[slot];
+        const suggestion = (this.suggestions || {}).this;
         const next = suggestion && suggestion.amount === amount ? null : amount;
         if (next !== t.amount) t.margin = null; // de oude marge hoorde bij het oude bedrag
         t.amount = next;
@@ -563,38 +559,42 @@ import KVChart from "./chart.js";
       this.render();
     },
 
-    commitMargin(slot, value) {
+    commitMargin(value) {
       const margin = clamp(Number(value) || 0, 0, 50);
-      const current = this.effectiveTarget(slot);
+      const current = this.effectiveTarget();
       if (!current || current.margin === margin) return;
-      this.targets[slot].margin = margin;
+      this.target.margin = margin;
       this.render();
     },
 
-    renderTargetFields(fc) {
-      const nextYm = fc.days[fc.days.length - 1].date.slice(0, 7);
-      for (const [slot, ym] of [["this", fc.thisMonth], ["next", nextYm]]) {
-        $(`#target-${slot}-field`).label = `Maanddoel ${monthLabel(ym)} (€)`;
-        $(`#margin-${slot}-field`).label = `Marge ${monthLabel(ym)} (± %)`;
-        const field = $(`#target-${slot}`);
-        const suggestion = fc.suggestions[slot];
-        const current = this.effectiveTarget(slot);
-        // Een foute invoer laten staan, zodat de gebruiker hem kan verbeteren.
-        if (!field.invalid) field.value = current ? fmtTarget(current.amount) : "";
-        $(`#margin-${slot}`).value = current ? current.margin : 0;
-        $(`#target-${slot}-field`).supportingLabel = !suggestion ? ""
-          : this.targets[slot].amount == null ? "Voorstel van het model"
-          : `Voorstel van het model: ${fmtMoney0(suggestion.amount)}`;
-        field.disabled = !fc.targetSupport.available;
-        $(`#margin-${slot}`).disabled = !fc.targetSupport.available;
+    /* De eerste tegel: het maandtotaal, direct aan te passen. Bij te weinig
+       historie is er geen maanddoel en staat er alleen het verwachte bedrag. */
+    renderTarget(fc, total, note) {
+      const { available, months, monthsNeeded } = fc.targetSupport;
+      const month = monthLabel(fc.thisMonth);
+      const current = this.effectiveTarget();
+      const field = $("#target-amount");
+      $("#target-card").hidden = false;
+      $("#target-field").hidden = !available;
+      $("#target-static-label").hidden = available;
+      $("#target-static").hidden = available;
+      $("#margin-field").hidden = !available;
+      $("#target-field").label = `Maanddoel ${month} (€)`;
+      $("#margin-field").label = `Marge ${month} (± %)`;
+      $("#target-static-label").textContent = `Verwacht — ${month}`;
+      $("#target-static").textContent = fmtMoney0(total);
+      // Een foute invoer laten staan, zodat de gebruiker hem kan verbeteren.
+      if (!field.invalid) field.value = current ? fmtTarget(current.amount) : "";
+      $("#target-margin").value = current ? current.margin : 0;
+
+      const parts = [note.text];
+      if (!available) {
+        parts.push(`aanpassen kan vanaf ${monthsNeeded} volledige maanden historie (nu ${months})`);
+      } else if (this.target.amount != null && fc.suggestions.this) {
+        parts.push(`model verwacht ${fmtMoney0(fc.suggestions.this.amount)}; maak het veld leeg om dat terug te zetten`);
       }
-      if (!fc.targetSupport.available) {
-        $("#target-help").textContent =
-          `Een maanddoel kan vanaf ${fc.targetSupport.monthsNeeded} volledige maanden historie; ` +
-          `deze dataset heeft er ${fc.targetSupport.months}.`;
-      } else {
-        $("#target-help").textContent = TARGET_HELP;
-      }
+      $("#target-note").textContent = parts.filter(Boolean).join(" · ");
+      $("#target-note").setAttribute("color", note.state || "secondary");
     },
 
     /* Een afwijkende dag wordt gemeld en niet gladgestreken: het kan een echte
@@ -655,7 +655,7 @@ import KVChart from "./chart.js";
       if (!on) return;
       if ($("#kpi-row").dataset.state !== "skeleton") {
         $("#kpi-row").dataset.state = "skeleton";
-        $("#kpi-row").innerHTML = Array.from({ length: 3 }, () =>
+        $("#kpi-row").innerHTML = Array.from({ length: $("#target-card").hidden ? 3 : 2 }, () =>
           card(`<nldd-activity-indicator size="24" timing="instant"
                                          text="Kengetallen laden"></nldd-activity-indicator>`)
         ).join("");
@@ -725,7 +725,6 @@ import KVChart from "./chart.js";
       if (!showLastYear) days = days.map((d) => ({ ...d, lastYearActual: null }));
 
       const hasTarget = Object.keys(fc.targets).length > 0;
-      this.renderTargetFields(fc);
       $("#toggle-profile").hidden = !hasTarget;
       $("#chart-hint").textContent = HINT_START + (hasTarget
         ? "de andere dagen van die maand verdelen het verschil, zodat het maandtotaal gelijk blijft."
@@ -760,7 +759,10 @@ import KVChart from "./chart.js";
         const off = activePath.offTarget[ym];
         const parts = [];
         if (off) {
-          parts.push(`${fmtMoney(Math.abs(off))} ${off > 0 ? "boven" : "onder"} het maanddoel`);
+          // In de eerste tegel staat het doel zelf, dus het verwachte totaal hoort erbij.
+          const basis = ym === fc.thisMonth ? "het maanddoel" : "de verwachting van het model";
+          parts.push((ym === fc.thisMonth ? `verwacht ${fmtMoney0(totThis)}, ` : "") +
+            `${fmtMoney(Math.abs(off))} ${off > 0 ? "boven" : "onder"} ${basis}`);
         } else if (target) {
           parts.push(`${target.suggested ? "voorstel van het model" : "eigen maanddoel"}${target.marginPct ? `, marge ± ${target.marginPct.toLocaleString("nl-NL")}%` : ""}`);
         }
@@ -776,7 +778,8 @@ import KVChart from "./chart.js";
       };
       const nextMonthYm = (fc.days.map((d) => d.date.slice(0, 7))
         .find((ym) => ym !== fc.thisMonth)) || fc.thisMonth;
-      this.renderKpis(fc, totThis, totNext, showNext, note(fc.thisMonth), note(nextMonthYm));
+      this.renderTarget(fc, totThis, note(fc.thisMonth));
+      this.renderKpis(fc, totNext, showNext, note(nextMonthYm));
       this.renderTotals(fc, showTotals, {
         totThis, totNext,
         lyThis: fc.totals.thisMonthLastYear,
@@ -879,11 +882,11 @@ import KVChart from "./chart.js";
       $("#adjust-info").innerHTML = n
         ? `<strong>${n} bijstelling${n > 1 ? "en" : ""}</strong> in dit scenario — ${
              this.offTarget
-               ? "het maanddoel wordt niet gehaald of overschreden; pas een bijstelling of het doel aan."
+               ? "de dagen tellen niet meer op tot het maandtotaal; pas een bijstelling aan."
              : entries.every((d) => fc.targets[d.date.slice(0, 7)])
-               ? "de andere dagen verdelen het verschil binnen het maanddoel."
+               ? "de andere dagen verdelen het verschil binnen het maandtotaal."
                : entries.some((d) => fc.targets[d.date.slice(0, 7)])
-                 ? "latere dagen bewegen mee; in een maand met een maanddoel verdelen de andere dagen het verschil."
+                 ? "latere dagen bewegen mee; in een maand met een vast totaal verdelen de andere dagen het verschil."
                  : "latere dagen bewegen evenredig mee."}${clampNote}`
         : "";
       $("#btn-reset-adjust").hidden = n === 0;
@@ -1035,7 +1038,7 @@ import KVChart from "./chart.js";
       }
     },
 
-    renderKpis(fc, totThis, totNext, showNext, noteThis, noteNext) {
+    renderKpis(fc, totNext, showNext, noteNext) {
       // Hebben beide maanden een doel, dan komt de hele band uit het
       // verdeelmodel en hoort daar ook de bijbehorende meting bij.
       const a = fc.allocationMetrics;
@@ -1051,7 +1054,6 @@ import KVChart from "./chart.js";
         : off < 0 ? "band te smal — model is overmoedig" : "band te breed — weinig informatief";
 
       const kpis = [
-        { label: `Verwacht — ${monthLabel(fc.thisMonth)}`, value: fmtMoney0(totThis), note: noteThis.text, state: noteThis.state },
         ...(showNext
           ? [{ label: "Verwacht — volgende maand", value: fmtMoney0(totNext), note: noteNext.text, state: noteNext.state }]
           : []),
@@ -1244,7 +1246,7 @@ import KVChart from "./chart.js";
       if (Math.abs(value - wanted) > 0.01) {
         this.sharesMessage(`${dateLabel(date)} is begrensd tot ${fmtMoney(value)}: ` +
           (this.lastForecast.targets[date.slice(0, 7)]
-            ? "één dag kan niet meer zijn dan het maanddoel."
+            ? "één dag kan niet meer zijn dan het maandtotaal."
             : `een bijstelling mag ${fmtFactor(RATIO_MIN)}× tot ${fmtFactor(RATIO_MAX)}× de modelwaarde zijn.`));
       }
     },
@@ -1535,17 +1537,15 @@ import KVChart from "./chart.js";
     $(id).addEventListener("change", () => graphScreen.render());
   }
 
-  for (const slot of TARGET_SLOTS) {
-    $(`#target-${slot}`).addEventListener("change", () => graphScreen.commitTarget(slot));
-    // nldd-number-field vuurt geen change na typen, en focusout blijft uit als
-    // Tab naar zijn eigen knoppen gaat. Dus op input, met een korte wachttijd.
-    const margin = $(`#margin-${slot}`);
-    let timer;
-    margin.addEventListener("input", () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => graphScreen.commitMargin(slot, margin.value), 300);
-    });
-  }
+  $("#target-amount").addEventListener("change", () => graphScreen.commitTarget());
+  // nldd-number-field vuurt geen change na typen, en focusout blijft uit als
+  // Tab naar zijn eigen knoppen gaat. Dus op input, met een korte wachttijd.
+  let marginTimer;
+  $("#target-margin").addEventListener("input", (evt) => {
+    const margin = evt.currentTarget;
+    clearTimeout(marginTimer);
+    marginTimer = setTimeout(() => graphScreen.commitMargin(margin.value), 300);
+  });
 
   $("#btn-reset-adjust").addEventListener("click", () => {
     const s = graphScreen.active();

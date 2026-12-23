@@ -92,6 +92,9 @@ nldd-top-navigation-bar,
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: var(--primitives-space-16);
 }
+/* De tegels uit app.js doen mee in hetzelfde raster als de vaste doeltegel. */
+#kpi-row { display: contents; }
+#kpi-row[data-state="error"] > * { grid-column: 1 / -1; }
 
 .kv-kpi__value { font-variant-numeric: tabular-nums; }
 

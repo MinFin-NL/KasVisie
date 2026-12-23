@@ -25,7 +25,7 @@ from . import allocation, models
 from .data import NL_HOLIDAYS
 
 STATUS = "bèta"
-CONTACT = "innovatiemanagamentfinancien@minfin.nl"
+CONTACT = "innovatiemanagementfinancien@minfin.nl"
 OWNER = "Ministerie van Financiën — Innovatiemanagement"
 
 # Versiegeschiedenis per model. Nieuwe regel bovenaan toevoegen bij elke
