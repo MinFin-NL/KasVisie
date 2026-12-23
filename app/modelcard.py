@@ -21,7 +21,7 @@ from datetime import date
 
 import pandas as pd
 
-from . import models
+from . import allocation, models
 from .data import NL_HOLIDAYS
 
 STATUS = "bèta"
@@ -33,6 +33,23 @@ OWNER = "Ministerie van Financiën — Innovatiemanagement"
 # nabewerking). De commit maakt de wijziging terug te vinden.
 CHANGELOG: dict[str, list[dict]] = {
     "gbr": [
+        {
+            "version": "1.2.0",
+            "date": "2026-12-23",
+            "commit": None,
+            "changes": [
+                "Maanddoel per maand, vooringevuld met wat het model verwacht en door de "
+                "gebruiker aan te passen. Een apart verdeelmodel bepaalt welk aandeel op welke "
+                "dag valt. De dagen tellen altijd op tot het maanddoel.",
+                "Eigen backtest voor de verdeling, per hele maand, en een "
+                "onzekerheidsband op basis van de fouten daaruit.",
+                "Het maandtotaal dat het model voorstelt is gelijk aan 1.1.0; de verdeling "
+                "over de dagen komt nu uit het verdeelmodel en kan dus verschillen.",
+                "Modelkaart herzien: beschrijft nu de twee stappen, maandtotaal en verdeling.",
+                "Binnen een maand met een maanddoel zijn alle dagen vrij bij te stellen, "
+                "ook weekend- en feestdagen en ook tot nul.",
+            ],
+        },
         {
             "version": "1.1.0",
             "date": "2026-08-13",
@@ -62,7 +79,9 @@ CHANGELOG: dict[str, list[dict]] = {
 
 PURPOSE = {
     "goal": "Een dagelijkse prognose van de kasontvangsten voor de lopende en de "
-            "volgende maand, zodat de kaspositie vooruit te plannen is.",
+            "volgende maand, zodat de kaspositie vooruit te plannen is. Het "
+            "model stelt een maandtotaal voor, dat de gebruiker kan vervangen door een "
+            "eigen maanddoel, en verdeelt dat over de dagen.",
     "users": "Medewerkers kasbeheer en treasury binnen het Ministerie van Financiën.",
     "decision": "Het model doet geen uitspraken over personen en neemt geen besluiten. "
                 "De uitkomst is een hulpmiddel bij een menselijke inschatting; de "
@@ -79,16 +98,17 @@ FEATURES = [
     ("dom", "Dag van de maand", "Vangt vaste betaalmomenten binnen de maand op."),
     ("month", "Maandnummer", "Seizoenseffecten over het jaar."),
     ("is_weekend", "Weekend (ja/nee)", "Op zaterdag en zondag is er nauwelijks verkeer."),
-    ("is_holiday", "Nederlandse feestdag (ja/nee)", "Feestdagen gedragen zich als weekenddagen."),
+    ("is_holiday", "Nederlandse feestdag (ja/nee)", "Op feestdagen kunnen de ontvangsten afwijken van een gewone werkdag."),
     ("settlement_window", "Betaalvenster: 24e t/m 29e", "Rond het maandeinde piekt de afwikkeling."),
     ("days_to_eom", "Dagen tot einde maand", "Maakt de aanloop naar het maandeinde expliciet."),
-    ("t", "Tijdstrend in jaren", "Vangt geleidelijke groei of krimp op."),
+    ("t", "Tijdstrend in jaren", "Vangt geleidelijke groei of krimp op. Alleen in stap 1."),
 ]
 
 HYPERPARAMETERS = [
     ("Algoritme", "GradientBoostingRegressor (scikit-learn)"),
-    ("Verliesfunctie", "quantile"),
-    ("Kwantielen", "0,10 · 0,50 · 0,90 — drie afzonderlijk getrainde modellen"),
+    ("Stap 1: maandtotaal", "voorspelt euro's per dag (mediaan); de som is het voorgestelde maandtotaal"),
+    ("Stap 2: verdeling", "voorspelt het aandeel van elke dag (absolute fout), daarna geschaald tot 100%"),
+    ("Onzekerheidsband", "10%- en 90%-grens van 2.000 gesimuleerde verdelingen"),
     ("Aantal bomen", "200"),
     ("Maximale diepte", "3"),
     ("random_state", "0 — vaste waarde, dus dezelfde data geeft dezelfde uitkomst"),
@@ -105,22 +125,52 @@ COMPARISON = (
     "en weekenddagen."
 )
 
+# Geldt voor het dagmodel (stap 1); de nabewerking van de verdeling staat in
+# ALLOCATION.
 POSTPROCESSING = [
     "Op weekend- en feestdagen wordt de voorspelling begrensd op het mediane niveau "
-    "van gesloten dagen in de trainingsdata, en de band navenant dichtgeknepen.",
+    "van gesloten dagen in de trainingsdata.",
     "Negatieve voorspellingen worden op nul gezet.",
-    "De ondergrens wordt nooit boven de puntvoorspelling gelegd, de bovengrens nooit eronder.",
+    "Bij te weinig historie voor een verdeling toont de applicatie deze dagprognose zelf, met "
+    "een band uit twee extra modellen voor de 10%- en 90%-grens.",
 ]
 
+ALLOCATION = {
+    "summary": "Gradient Boosting leert hier niet het bedrag maar het aandeel van elke dag in "
+               "het maandtotaal. Wat er van het maanddoel nog moet binnenkomen, wordt naar die "
+               "aandelen verdeeld. Dit bepaalt de dagbedragen en percentages op het scherm.",
+    "steps": [
+        "Getraind op volledige maanden, met dezelfde kenmerken behalve de tijdstrend: "
+        "groei zit in het maanddoel, niet in de verdeling.",
+        "De aandelen worden gedeeld door hun som, zodat de dagen precies optellen tot "
+        "het maanddoel. Al ontvangen bedragen gaan er eerst af.",
+        "Weekenddagen blijven op hun gebruikelijke niveau. Voor feestdagen bepaalt de "
+        "historie of er normaal gesproken ontvangsten zijn.",
+        "De band komt uit gesimuleerde verdelingen met de fouten uit de backtest, die "
+        "elk weer optellen tot het maanddoel. De marge verbreedt de band. Bij het "
+        "voorstel van het model is dat de gemeten fout van zijn eigen maandtotalen.",
+        "Het gebruikelijke patroon is het gemiddelde aandeel rond dezelfde dag van de "
+        "maand. Dagen die daar sterk van afwijken worden gemeld, niet aangepast.",
+    ],
+}
+
 LIMITATIONS = [
+    "Een eigen maanddoel is een aanname van de gebruiker. Het model controleert niet of het "
+    "bedrag realistisch is; een verkeerd doel werkt door in elke dag.",
     "Het model kent alleen de kalender en de eigen historie. Beleidswijzigingen, "
     "incidentele grote posten of externe schokken zitten er niet in.",
+    "Het voorgestelde maandtotaal is een ruwe schatting; de gemeten fout staat bij de "
+    "prestaties. Wie het maandbedrag beter kent, vult beter een eigen maanddoel in.",
+    "Omdat de dagen samen vastliggen op het maanddoel, werkt een misser op één dag door "
+    "in de andere dagen.",
     "De onzekerheidsband is gekalibreerd op het verleden. Bij een structuurbreuk "
-    "klopt de band niet meer.",
+    "klopt de band niet meer. Een eigen maanddoel met marge 0 telt als zeker.",
     "Handmatige bijstellingen zijn aannames van de gebruiker, geen modeluitkomst. "
     "Ze worden in de export apart als scenariokolom bijgehouden.",
-    "De backtest beslaat de laatste 28 dagen. Dat is een korte periode: "
-    "één afwijkende maand beïnvloedt het cijfer sterk.",
+    f"De verdeling is getest op maximaal {allocation.MAX_BACKTEST_MONTHS} maanden. Dat zijn "
+    "weinig waarnemingen: één afwijkende maand beïnvloedt de cijfers merkbaar.",
+    f"Bij minder dan {allocation.MIN_MONTHS} volledige maanden historie is er geen maanddoel "
+    "en geen verdeling in percentages.",
     "Bij minder dan 60 dagen historie weigert de applicatie een prognose te maken.",
 ]
 
@@ -169,12 +219,13 @@ def training_data(store) -> dict:
         "median": round(float(pd.Series(values).median()), 2),
         "max": round(float(values.max()), 2),
         "fingerprint": data_fingerprint(df),
-        "trainedOn": "Alle beschikbare dagen; de backtest houdt de laatste "
-                     f"{models.BACKTEST_DAYS} dagen apart.",
+        "trainedOn": "Maandtotaal: alle beschikbare dagen. Verdeling: alleen volledige "
+                     f"maanden ({allocation.complete_months(df)}).",
     }
 
 
-def build(model_key: str, store, metrics: dict | None) -> dict:
+def build(model_key: str, store, metrics: dict | None,
+          allocation_metrics: dict | None = None) -> dict:
     """Stelt de volledige modelkaart samen."""
     entries = CHANGELOG.get(model_key, [])
     return {
@@ -199,6 +250,11 @@ def build(model_key: str, store, metrics: dict | None) -> dict:
         },
         "trainingData": training_data(store),
         "performance": metrics,
+        "allocation": {
+            **ALLOCATION,
+            "metrics": allocation_metrics,
+            "monthsNeeded": allocation.MIN_MONTHS,
+        },
         "limitations": LIMITATIONS,
         "changelog": entries,
     }

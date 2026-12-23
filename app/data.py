@@ -66,6 +66,36 @@ class DataStore:
         }
 
 
+_THOUSANDS_DOT = r"-?\d{1,3}(\.\d{3})+"
+
+
+def parse_amounts(values: pd.Series) -> pd.Series:
+    """Leest bedragen in Nederlandse of internationale notatie.
+
+    Het decimaalteken wordt per kolom bepaald, niet per cel: "8.000" is in
+    een kolom met "1.250.000" duizend, in een kolom met "165.39" acht.
+    - Komma aanwezig: Nederlands ("8.000,50" -> 8000.5); punten zijn duizendtallen.
+    - Alleen punten, en elk getal met een punt is in groepjes van drie
+      ("8.000", "1.250.000"): duizendtallen.
+    - Anders is de punt het decimaalteken ("165.39").
+    """
+    text = (
+        values.astype(str)
+        .str.replace(r"[€\s ]", "", regex=True)
+        .str.replace("'", "", regex=False)
+    )
+    has_comma = text.str.contains(",", regex=False)
+    has_dot = text.str.contains(".", regex=False)
+    if has_comma.any() and not (has_comma & has_dot & text.str.match(r"^-?[\d,]+\.\d+$")).any():
+        text = text.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+    elif has_comma.any():
+        # Engels met duizendtal-komma's: "8,000.50".
+        text = text.str.replace(",", "", regex=False)
+    elif has_dot.any() and text[has_dot].str.fullmatch(_THOUSANDS_DOT).all():
+        text = text.str.replace(".", "", regex=False)
+    return pd.to_numeric(text, errors="coerce")
+
+
 def parse_csv(raw: bytes) -> pd.DataFrame:
     """Accepteert een CSV met een datumkolom en een cashflow-kolom.
 
@@ -75,7 +105,8 @@ def parse_csv(raw: bytes) -> pd.DataFrame:
     decimale komma.
     """
     # sep=None laat pandas het scheidingsteken raden; utf-8-sig haalt de BOM weg.
-    df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python", encoding="utf-8-sig")
+    # dtype=str: anders leest pandas "8.000" zelf al als 8.0.
+    df = pd.read_csv(io.BytesIO(raw), sep=None, engine="python", encoding="utf-8-sig", dtype=str)
     cols = {c.strip().lower(): c for c in df.columns}
 
     date_col = next((cols[k] for k in ("date", "datum") if k in cols), df.columns[0])
@@ -90,9 +121,7 @@ def parse_csv(raw: bytes) -> pd.DataFrame:
     out = pd.DataFrame(
         {
             "date": dates,
-            "cashflow": pd.to_numeric(
-                df[value_col].astype(str).str.replace(",", ".", regex=False), errors="coerce"
-            ),
+            "cashflow": parse_amounts(df[value_col]),
         }
     ).dropna()
     if out.empty:

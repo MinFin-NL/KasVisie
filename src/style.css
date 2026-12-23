@@ -20,6 +20,7 @@
   --kv-series-actual: #2f6cb3;
   --kv-series-pred: #d52b1e;
   --kv-series-lastyear: #3d8757;
+  --kv-series-profile: #6b5b00;
 
   /* Grafiekchroom volgt het thema (licht/donker) via de semantics. */
   --kv-chart-grid: var(--semantics-surfaces-tinted-border-color);
@@ -198,7 +199,7 @@ nldd-top-navigation-bar,
 .kv-editor__quick nldd-button { flex: 1 1 0; min-inline-size: 0; }
 
 /* ── Bijstellingen ─────────────────────────────────────────
-   De lijst zelf is een nldd-list; alleen de kop en de voet zijn een eigen
+   De dagen zelf staan in een nldd-table; alleen de kop en de voet zijn een eigen
    flexregel, omdat een veld en twee knoppen op één onderlijn moeten staan. */
 .kv-adjust-panel__head {
   display: flex;
@@ -222,27 +223,8 @@ nldd-top-navigation-bar,
 }
 #adjust-info { flex: 1 1 16rem; }
 
-/* De twee rijacties naast elkaar; de cel is fit-content en zou ze anders
-   onder elkaar zetten zodra de tekst niet past. */
-.kv-adjust-actions {
-  display: flex;
-  gap: var(--primitives-space-4);
-}
-
-.kv-adjust-values {
-  display: grid;
-  grid-template-columns: 7.5rem 1.25rem 7.5rem;
-  align-items: baseline;
-  gap: var(--primitives-space-4);
-  font-variant-numeric: tabular-nums;
-}
-.kv-adjust-values > * { text-align: right; }
-.kv-adjust-values > [aria-hidden] { text-align: center; }
-.kv-adjust-values .kv-adjust-base { text-decoration: line-through; }
-
 @media (max-width: 640px) {
   .kv-field--inline { flex: 1 1 100%; }
-  .kv-adjust-values { grid-template-columns: auto 1.25rem auto; }
 }
 
 /* ── Zijbalk ───────────────────────────────────────────────*/

@@ -15,8 +15,11 @@ Docker-container.
    - weekend- en feestdagmarkering, en een melding als de dataset achterloopt;
    - handmatige bijstelling per dag: klik een punt voor een exacte waarde, sleep
      het voor een snelle schatting, of gebruik het toetsenbord (pijltjes = 1%,
-     Shift = 10%, Enter = exacte invoer, Delete = wissen). Latere dagen bewegen
-     evenredig mee met een uitdovende factor;
+     Shift = 10%, Enter = exacte invoer, Delete = wissen). De andere dagen
+     van de maand verdelen het verschil; zonder maanddoel bewegen latere dagen mee met
+     een uitdovende factor;
+   - **maanddoel**: vooringevuld met het maandtotaal dat het model verwacht; vul een
+     eigen bedrag in en het model verdeelt dat over de dagen; zie hieronder;
    - **scenario's**: meerdere varianten naast elkaar, elk met eigen
      bijstellingen en een eigen toekomstpad, samen in de grafiek;
    - export naar CSV of Excel van de hele prognoseperiode, met een kolom per
@@ -45,6 +48,40 @@ achteraf te herleiden is welk model op welke gegevens een bestand heeft
 geproduceerd. Voeg bij elke wijziging die de uitkomst kan veranderen een regel
 toe aan `CHANGELOG`.
 
+### Maanddoel: alleen de verdeling voorspellen
+
+Is het maandbedrag (ongeveer) bekend, dan bepaalt `app/allocation.py` op welke dag
+het binnenkomt:
+
+    dagbedrag = (maanddoel − al ontvangen) × aandeel / som van de aandelen
+
+- **Voorstel.** Het veld is vooringevuld met het totaal dat het dagmodel verwacht. De
+  marge daarbij is de gemeten fout van die maandtotalen (80%), naar rato van wat nog
+  moet binnenkomen. Bij een eigen bedrag begint de marge op 0. Leegmaken zet het
+  voorstel terug.
+- **Telt altijd op.** De dagen vormen samen op de cent het maanddoel.
+- **Model.** Gradient Boosting op het aandeel van elke dag in het maandtotaal,
+  getraind op volledige maanden (minimaal 6).
+- **Marge.** Een marge van ± 5% betekent dat het echte maandbedrag met 80% kans
+  binnen 5% van het doel ligt. De marge verbreedt de band, niet de middellijn.
+- **Feestdagen.** De historie bepaalt of er op feestdagen ontvangsten zijn; weekenden
+  blijven op hun gebruikelijke niveau.
+- **Logische spreiding.** De grafiek toont het gebruikelijke patroon ernaast en meldt
+  dagen die daar sterk van afwijken. Ze worden niet gladgestreken.
+- **Dagen in dit scenario.** Onder de grafiek staan per dag het bedrag, het percentage
+  van het maandtotaal en de opgetelde stand, volgens het actieve scenario. Bedragen zijn
+  daar direct aan te passen, en met een maanddoel ook percentages; een veld leegmaken
+  herstelt de modelwaarde. De export heeft dezelfde percentages per reeks.
+- **Bijstellen.** Elke dag die nog moet komen is aan te passen, ook weekend- en
+  feestdagen en ook tot nul. Binnen een maand met een doel verdelen de andere dagen het verschil,
+  ook de eerdere. Vragen de bijstellingen samen meer dan het doel, dan meldt het
+  scherm de overschrijding.
+- **Te weinig historie** (minder dan 6 volledige maanden): geen maanddoel, en de
+  prognose komt rechtstreeks uit het dagmodel.
+
+De backtest gaat per hele maand en staat op de modelkaart. Via de API:
+`GET /api/forecast?targetThis=12500&marginThis=5` (en `targetNext`/`marginNext`).
+
 ### Modellen aan- en uitzetten
 
 Alleen modellen in `models.MODELS` worden aangeboden; `models.FUTURE_MODELS`
@@ -64,10 +101,13 @@ tonen expliciet welke dag ertegenover staat.
 
 ### Grenzen aan bijstellingen
 
-Een bijstelling verandert een dag met een verhouding t.o.v. de modelprognose.
-Die verhouding is begrensd op 0,2× – 5×, zowel per losse bijstelling als
-cumulatief. Weekend- en feestdagen zijn niet bij te stellen: hun prognose is
-structureel nul, waardoor een verhouding daar betekenisloos is.
+Met een maanddoel ligt het totaal vast en mag elke dag die nog moet komen elk bedrag
+tussen nul en het maanddoel krijgen.
+
+Zonder maanddoel (te weinig historie) verandert een bijstelling een dag met een
+verhouding t.o.v. de modelprognose. Die is begrensd op 0,2× – 5×, zowel per losse
+bijstelling als cumulatief. Weekend- en feestdagen zijn dan niet bij te stellen: hun
+prognose is structureel nul, waardoor een verhouding daar betekenisloos is.
 
 ## Frontend en design system
 

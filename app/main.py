@@ -11,7 +11,7 @@ from fastapi import Body, FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import export, modelcard, models
+from . import allocation, export, modelcard, models
 from .data import NL_HOLIDAYS, STORE, parse_csv
 
 # De frontend heeft geen bouwstap: index.html, src/ en het NLDD Design System in
@@ -26,6 +26,10 @@ WEB_ROOT = Path(
 # De modellen zijn deterministisch (random_state=0), dus een prognose hoeft per
 # (dataset, model) maar één keer berekend te worden. Scheelt ~600 ms per klik.
 _FORECAST_CACHE: dict[tuple[int, str], dict] = {}
+
+# Het verdeelmodel (voor maanddoelen) kost met backtest ~1,5 s en hangt niet van
+# het doel af: één keer trainen per dataset, daarna is verdelen vrijwel gratis.
+_ALLOCATION_CACHE: dict[tuple[int, str], allocation.Fitted] = {}
 
 # Vergelijking met vorig jaar loopt 52 weken terug, niet één kalenderjaar.
 # Een jaar is 52 weken plus één dag, dus dezelfde kalenderdatum valt vorig jaar
@@ -90,7 +94,21 @@ def data() -> dict:
 
 
 @app.get("/api/forecast")
-def forecast(model: str = "gbr") -> dict:
+def forecast(
+    model: str = "gbr",
+    targetThis: float | None = None,
+    targetNext: float | None = None,
+    marginThis: float = 0.0,
+    marginNext: float = 0.0,
+) -> dict:
+    """Dagprognose; met een maanddoel wordt dat bedrag over de maand verdeeld."""
+    return _forecast_with_targets(model, {
+        "this": {"amount": targetThis, "margin": marginThis},
+        "next": {"amount": targetNext, "margin": marginNext},
+    })
+
+
+def _base_forecast(model: str) -> dict:
     if model not in models.MODELS:
         raise HTTPException(status_code=400, detail=f"Onbekend model '{model}'.")
     if not STORE.ready:
@@ -100,6 +118,90 @@ def forecast(model: str = "gbr") -> dict:
     if key not in _FORECAST_CACHE:
         _FORECAST_CACHE[key] = _compute_forecast(model)
     return _FORECAST_CACHE[key]
+
+
+def _fitted_allocation(model: str) -> allocation.Fitted:
+    key = (STORE.version, model)
+    if key not in _ALLOCATION_CACHE:
+        _ALLOCATION_CACHE[key] = allocation.fit(STORE.df, model)
+    return _ALLOCATION_CACHE[key]
+
+
+def _forecast_with_targets(model: str, raw_targets) -> dict:
+    base = _base_forecast(model)
+    raw_targets = raw_targets or {}
+    if not isinstance(raw_targets, dict):
+        raise HTTPException(status_code=400, detail="Maanddoelen moeten een object zijn.")
+    try:
+        targets = {}
+        for slot in ("this", "next"):
+            item = raw_targets.get(slot) or {}
+            if not isinstance(item, dict):
+                raise allocation.AllocationError("Elk maanddoel moet een object zijn.")
+            target = allocation.make_target(item.get("amount"), item.get("margin"))
+            if target:
+                targets[slot] = target
+        return _apply_targets(base, targets) if targets else base
+    except allocation.AllocationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _apply_targets(base: dict, targets: dict[str, allocation.Target]) -> dict:
+    """Vervangt in de maanden met een maanddoel de prognose door de verdeling."""
+    # Kopie per dag: de basisprognose staat in de cache en mag niet wijzigen.
+    days = [dict(d) for d in base["days"]]
+    applied = {}
+    fitted = _fitted_allocation(base["model"])
+    for slot, target in targets.items():
+        rows = [d for d in days if (d["date"][:7] == base["thisMonth"]) == (slot == "this")]
+        ym = rows[0]["date"][:7]
+        received = round(sum(d["actual"] for d in rows if d["actual"] is not None), 2)
+        if target.amount < received:
+            raise allocation.AllocationError(
+                f"Het maanddoel voor {ym} is lager dan wat er al ontvangen is "
+                f"(€ {received:.2f})."
+            )
+        open_rows = [d for d in rows if d["actual"] is None]
+        dates = pd.DatetimeIndex([d["date"] for d in open_rows])
+        result = allocation.allocate(fitted, dates, target, received)
+        for row, r in zip(open_rows, result.itertuples()):
+            row |= {
+                "pred": round(float(r.pred), 2),
+                "lo": round(float(r.lo), 2),
+                "hi": round(float(r.hi), 2),
+                "profile": round(float(r.profile), 2),
+                "unusual": bool(r.unusual),
+            }
+        suggestion = base["suggestions"].get(slot)
+        applied[ym] = {
+            "amount": target.amount,
+            "marginPct": target.margin_pct,
+            "received": received,
+            # Voorstel van het model of een bedrag van de gebruiker: dat
+            # verschil hoort zichtbaar te zijn, op het scherm en in de export.
+            "suggested": bool(suggestion) and target.amount == suggestion["amount"],
+        }
+
+    totals = dict(base["totals"])
+    for slot, target in targets.items():
+        totals["thisMonth" if slot == "this" else "nextMonth"] = target.amount
+    return {
+        **base,
+        "days": days,
+        "dragFloor": _drag_floor(days),
+        "totals": totals,
+        "targets": applied,
+        "allocationMetrics": fitted.metrics,
+    }
+
+
+def _drag_floor(days: list[dict]) -> float:
+    """Ondergrens waaronder een dag structureel gesloten is (weekend/feestdag).
+
+    Schaalvrij, zodat de guard ook klopt bij bedragen in miljoenen.
+    """
+    positive = [r["pred"] for r in days if r.get("pred") is not None and r["pred"] > 0]
+    return round(0.02 * float(pd.Series(positive).median()), 6) if positive else 0.0
 
 
 def _compute_forecast(model: str) -> dict:
@@ -149,10 +251,15 @@ def _compute_forecast(model: str) -> dict:
         vals = [v for v in vals if v is not None]
         return round(sum(vals), 2) if vals else None
 
-    # Ondergrens waaronder een dag structureel gesloten is (weekend/feestdag).
-    # Schaalvrij, zodat de guard ook klopt bij bedragen in miljoenen.
-    positive = [r["pred"] for r in days if r.get("pred") is not None and r["pred"] > 0]
-    drag_floor = round(0.02 * float(pd.Series(positive).median()), 6) if positive else 0.0
+    months_available = allocation.complete_months(df)
+    totals = {"this": month_total(this_rows, "pred"), "next": month_total(next_rows, "pred")}
+    suggestions = {}
+    if months_available >= allocation.MIN_MONTHS:
+        for slot, rows in (("this", this_rows), ("next", next_rows)):
+            received = sum(r["actual"] for r in rows if r["actual"] is not None)
+            suggestion = allocation.suggest(_fitted_allocation(model), totals[slot], received)
+            if suggestion:
+                suggestions[slot] = suggestion
 
     real_today = _date.today()
     return {
@@ -165,7 +272,7 @@ def _compute_forecast(model: str) -> dict:
         "today": real_today.isoformat(),
         "staleDays": (real_today - last_obs.date()).days,
         "currency": "EUR",
-        "dragFloor": drag_floor,
+        "dragFloor": _drag_floor(days),
         # Modelversie plus vingerafdruk van de trainingsset: samen maken die
         # een prognose achteraf herleidbaar.
         "modelVersion": modelcard.version(model),
@@ -174,10 +281,20 @@ def _compute_forecast(model: str) -> dict:
         "thisMonth": f"{month_start:%Y-%m}",
         "days": days,
         "totals": {
-            "thisMonth": month_total(this_rows, "pred"),
-            "nextMonth": month_total(next_rows, "pred"),
+            "thisMonth": totals["this"],
+            "nextMonth": totals["next"],
             "thisMonthLastYear": ly_total(this_rows),
             "nextMonthLastYear": ly_total(next_rows),
+        },
+        # Maand -> maanddoel; leeg zolang het model zelf het niveau voorspelt.
+        "targets": {},
+        # Vooringevuld maanddoel: het totaal dat het model zelf verwacht.
+        "suggestions": suggestions,
+        "targetSupport": {
+            "available": months_available >= allocation.MIN_MONTHS,
+            "months": months_available,
+            "monthsNeeded": allocation.MIN_MONTHS,
+            "maxMarginPct": allocation.MAX_MARGIN_PCT,
         },
         "metrics": {**metrics, "coverage_target": round(100 * (models.Q_HI - models.Q_LO))},
     }
@@ -191,8 +308,11 @@ def model_card(model: str = "gbr") -> dict:
     # Metrieken alleen als er genoeg data is; de kaart zelf staat los daarvan.
     metrics = None
     if model in models.MODELS and STORE.ready:
-        metrics = forecast(model)["metrics"]
-    return modelcard.build(model, STORE, metrics)
+        metrics = _base_forecast(model)["metrics"]
+    allocation_metrics = None
+    if metrics and allocation.complete_months(STORE.df) >= allocation.MIN_MONTHS:
+        allocation_metrics = _fitted_allocation(model).metrics
+    return modelcard.build(model, STORE, metrics, allocation_metrics)
 
 
 CONTENT_TYPES = {
@@ -209,7 +329,8 @@ def export_forecast(payload: dict = Body(...)) -> Response:
         raise HTTPException(status_code=400, detail=f"Onbekend formaat '{fmt}'.")
 
     model = str(payload.get("model", "gbr"))
-    fc = forecast(model)  # hergebruikt de cache en de modelvalidatie
+    # Hergebruikt de cache en de validatie; met dezelfde maanddoelen als op het scherm.
+    fc = _forecast_with_targets(model, payload.get("targets"))
 
     valid_dates = {d["date"] for d in fc["days"]}
     try:

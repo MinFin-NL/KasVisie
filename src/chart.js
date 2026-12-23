@@ -24,6 +24,7 @@ const KVChart = (function () {
     actual: "#2f6cb3",
     pred: "#d52b1e",
     lastYear: "#3d8757",
+    profile: "#6b5b00",
     weekend: "rgba(96, 116, 130, 0.10)",
     holiday: "rgba(255, 182, 18, 0.18)",
     thisMonth: "rgba(47, 108, 179, 0.05)",
@@ -41,6 +42,7 @@ const KVChart = (function () {
     actual: "--kv-series-actual",
     pred: "--kv-series-pred",
     lastYear: "--kv-series-lastyear",
+    profile: "--kv-series-profile",
     grid: "--kv-chart-grid",
     axis: "--kv-chart-axis",
     focus: "--kv-chart-focus",
@@ -57,6 +59,7 @@ const KVChart = (function () {
 
   const SERIES = [
     { key: "lastYearActual", label: "Werkelijk vorig jaar", color: COLORS.lastYear, dash: "2 4", width: 2, swatch: "dotted" },
+    { key: "profile", label: "Gebruikelijk patroon", color: COLORS.profile, dash: "3 3", width: 2.5, swatch: "dotted" },
     { key: "actual", label: "Werkelijk", color: COLORS.actual, dash: null, width: 2, swatch: "solid" },
     { key: "pred", label: "Prognose (model)", color: COLORS.pred, dash: "6 4", width: 2, swatch: "dashed" },
   ];
@@ -83,9 +86,10 @@ const KVChart = (function () {
     return pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
   }
 
-  // days: [{date, actual, pred, lo, hi, lastYearActual, weekend, holiday}]
-  // opts: {forecastStart, thisMonth, tooltipEl, dragFloor, focusDate,
+  // days: [{date, actual, pred, lo, hi, profile, unusual, lastYearActual, weekend, holiday}]
+  // opts: {forecastStart, thisMonth, tooltipEl, focusDate,
   //        scenarios: [{id, name, color, active, values: []}],
+  //        isEditable(day), stepBase(day), maxValue(day),
   //        fmtMoney, fmtAxis, onAdjust(date, value), onOpenEditor(date)}
   function render(svg, days, opts) {
     readColors(svg);
@@ -115,7 +119,7 @@ const KVChart = (function () {
     // ── Y-domein: altijd de volledige reeks, inclusief pieken ──
     let dataMax = 0;
     for (const d of days) {
-      for (const k of ["actual", "hi", "pred", "lastYearActual"]) {
+      for (const k of ["actual", "hi", "pred", "lastYearActual", "profile"]) {
         if (d[k] != null && d[k] > dataMax) dataMax = d[k];
       }
     }
@@ -244,16 +248,15 @@ const KVChart = (function () {
     }
 
     // ── Bedienbare prognosepunten ──
-    // Structureel gesloten dagen (weekend/feestdag, prognose ~0) doen niet mee:
-    // hun basiswaarde is nul, dus een verhouding is daar betekenisloos.
-    const floor = opts.dragFloor || 0;
+    // Welke dagen meedoen bepaalt de app: met een maanddoel alle dagen, zonder
+    // maanddoel niet de gesloten dagen (hun basis is nul, dus daar is een
+    // verhouding betekenisloos).
     const activeColor = active ? active.color : COLORS.pred;
     const handles = new Map(); // date -> circle
     days.forEach((d, i) => {
       if (d.pred == null) return;
       const v = handleValue(d, i);
-      const editable = d.pred >= floor && !d.weekend && !d.holiday;
-      if (!editable) {
+      if (!opts.isEditable(d)) {
         el("circle", { cx: x(i), cy: y(v), r: 2.5, fill: COLORS.pred, opacity: 0.35 }, plot);
         return;
       }
@@ -266,7 +269,7 @@ const KVChart = (function () {
         tabindex: "0",
         role: "slider",
         "aria-valuemin": "0",
-        "aria-valuemax": Math.round(d.pred * (opts.ratioMax || 5)),
+        "aria-valuemax": Math.round(opts.maxValue(d)),
         "aria-valuenow": Math.round(v),
         "aria-label": `${d.date}: prognose ${opts.fmtMoney(v)}. Pijltjestoetsen om bij te stellen, Enter voor exacte invoer.`,
       }, plot);
@@ -344,13 +347,13 @@ const KVChart = (function () {
       const d = days[i];
       const current = handleValue(d, i);
       const stepBig = evt.shiftKey;
-      const step = d.pred * (stepBig ? 0.1 : 0.01);
+      const step = opts.stepBase(d) * (stepBig ? 0.1 : 0.01);
       let next = null;
 
       if (evt.key === "ArrowUp" || evt.key === "ArrowRight") next = current + step;
       else if (evt.key === "ArrowDown" || evt.key === "ArrowLeft") next = current - step;
-      else if (evt.key === "PageUp") next = current + d.pred * 0.1;
-      else if (evt.key === "PageDown") next = current - d.pred * 0.1;
+      else if (evt.key === "PageUp") next = current + opts.stepBase(d) * 0.1;
+      else if (evt.key === "PageDown") next = current - opts.stepBase(d) * 0.1;
       else if (evt.key === "Home") next = d.pred; // terug naar de modelwaarde
       else if (evt.key === "Enter" || evt.key === " ") {
         evt.preventDefault();
@@ -395,6 +398,8 @@ const KVChart = (function () {
         d.pred != null
           ? `Prognose: ${opts.fmtMoney(d.pred)} (${opts.fmtMoney(d.lo)} – ${opts.fmtMoney(d.hi)})`
           : null,
+        d.profile != null ? `Gebruikelijk patroon: ${opts.fmtMoney(d.profile)}` : null,
+        d.unusual ? "Wijkt sterk af van het gebruikelijke patroon" : null,
       ];
       for (const s of scenarios) {
         if (s.values[i] == null) continue;

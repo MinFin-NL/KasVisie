@@ -30,9 +30,18 @@ import KVChart from "./chart.js";
   // Centen alleen tonen waar ze betekenis hebben; boven de 10.000 zijn ze ruis.
   const fmtMoney = (v) =>
     v == null ? "–" : (Math.abs(v) >= 10000 ? EUR0 : EUR2).format(v);
+  // Zonder valutateken, voor invoervelden; de eenheid staat in de kolomkop.
+  const fmtAmount = (v) =>
+    v.toLocaleString("nl-NL", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const fmtMoney0 = (v) => (v == null ? "–" : EUR0.format(v));
   const fmtAxis = (v) => EUR_COMPACT.format(v);
   const fmtPct = (v) => (v == null ? "–" : `${v > 0 ? "+" : ""}${v.toFixed(1)}%`);
+
+  const fmtShare = (v) => `${v.toLocaleString("nl-NL", { maximumFractionDigits: 1 })}%`;
+
+  // Vaste decimaal: in een kolom onder elkaar moeten de komma's uitlijnen.
+  const fmtShare1 = (v) => `${v.toLocaleString("nl-NL", {
+    minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
 
   const MONTH_NAMES = ["januari", "februari", "maart", "april", "mei", "juni",
     "juli", "augustus", "september", "oktober", "november", "december"];
@@ -112,6 +121,43 @@ import KVChart from "./chart.js";
      één actie op een dag met een prognose van bijna nul het totaal ontploffen. */
   const RATIO_MIN = 0.2, RATIO_MAX = 5, DECAY_DAYS = 7;
   const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  const round2 = (v) => Math.round(v * 100) / 100;
+
+  /* Bedrag uit een vrij tekstveld, in dezelfde notaties als de CSV-upload:
+     "12.500.000", "12500000,50" en "12500000.50". null als het geen getal is. */
+  function parseAmount(text) {
+    let t = text.replace(/[€\s']/g, "");
+    if (t.includes(",")) t = t.replace(/\./g, "").replace(",", ".");
+    else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, "");
+    return /^\d+(\.\d+)?$/.test(t) ? round2(Number(t)) : null;
+  }
+
+  const TARGET_SLOTS = ["this", "next"];
+  const TARGET_HELP = "Vooringevuld met wat het model voor de hele maand verwacht, inclusief " +
+    "wat al ontvangen is. Vul een eigen bedrag in als je dat beter weet; het model verdeelt het " +
+    "over de dagen. Maak het veld leeg om het voorstel terug te zetten.";
+  const fmtTarget = (v) => v.toLocaleString("nl-NL", { maximumFractionDigits: 2 });
+
+  const HINT_START = "Klik een prognosepunt aan voor een exacte waarde, of sleep het omhoog of " +
+    "omlaag voor een snelle schatting; ";
+  const HINT_KEYS = " Met het toetsenbord: Tab naar een punt, pijltjes voor stappen van 1% " +
+    "(Shift: 10%), Enter voor exacte invoer, Delete om te wissen.";
+
+  /* Is deze dag bij te stellen? Met een maanddoel elke dag die nog moet komen,
+     ook weekend en feestdag. Zonder maanddoel alleen dagen met een prognose van
+     betekenis, omdat een bijstelling dan als verhouding doorwerkt. */
+  function canAdjust(fc, d) {
+    if (d.actual != null || d.pred == null) return false;
+    if (fc.targets[d.date.slice(0, 7)]) return true;
+    return d.pred > 0 && d.pred >= (fc.dragFloor || 0) && !d.weekend && !d.holiday;
+  }
+
+  // Toegestane waarden voor een dag: [laagste, hoogste].
+  function adjustRange(fc, d) {
+    const target = fc.targets[d.date.slice(0, 7)];
+    return target ? [0, target.amount] : [RATIO_MIN * d.pred, RATIO_MAX * d.pred];
+  }
+
   // Nederlandse notatie: 0,2× in plaats van 0.2×.
   const fmtFactor = (v) => v.toLocaleString("nl-NL");
 
@@ -303,7 +349,9 @@ import KVChart from "./chart.js";
 
   /* ── Scherm 2: prognose ────────────────────────────────── */
   const graphScreen = {
-    cache: {}, // model -> forecast-respons
+    cache: {}, // model + maanddoelen -> forecast-respons
+    targets: { this: { amount: null, margin: null }, next: { amount: null, margin: null } },
+    renderSeq: 0,
     scenarios: [], // [{id, name, color, adjustments: {datum: waarde}}]
     activeId: null,
     modelsLoaded: false,
@@ -317,6 +365,12 @@ import KVChart from "./chart.js";
       this.cache = {};
       this.scenarios = [];
       this.activeId = null;
+      this.sharesMessage(null);
+      this.sharesShape = null;
+      // Een doel hoort bij de maanden van de oude dataset.
+      this.lastForecast = null;
+      this.suggestions = null;
+      this.resetTargets();
       this.closeEditor();
     },
 
@@ -350,30 +404,39 @@ import KVChart from "./chart.js";
     },
 
     /* ── Bijstellingspad ──────────────────────────────────────
-       Latere dagen bewegen mee met een exponentieel uitdovende factor
-       (halfwaardetijd ± 5 dagen). De verhouding wordt begrensd en dagen met een
-       prognose onder de vloer (weekend, feestdag) worden overgeslagen — daar is
-       een verhouding betekenisloos. */
-    computePath(days, adjustments, floor) {
+       Zonder maanddoel bewegen latere dagen mee met een exponentieel
+       uitdovende factor (halfwaardetijd ± 5 dagen). Met een maanddoel ligt het
+       maandtotaal vast: dan verdelen de overige dagen van die maand, ook de
+       eerdere, het verschil naar rato van hun prognose. Een bijstelling werkt
+       nooit door van of naar een maand met een maanddoel.
+       Zonder maanddoel is de verhouding begrensd en doen dagen onder de vloer
+       (weekend, feestdag) niet mee — daar is een verhouding betekenisloos. Met
+       een maanddoel is elk bedrag toegestaan: het totaal kan niet ontploffen. */
+    computePath(fc, adjustments) {
+      const days = fc.days;
+      const floor = fc.dragFloor || 0;
+      const targets = fc.targets || {};
+      const ymOf = (i) => days[i].date.slice(0, 7);
       const base = days.map((d) => (d.pred != null ? d.pred : null));
       const adj = base.slice();
-      let firstIdx = Infinity;
+      const touched = days.map(() => false);
+      const offTarget = {}; // maand -> bedrag boven (+) of onder (−) het maanddoel
       let clamped = 0;
 
       const entries = Object.entries(adjustments)
         .map(([date, value]) => [days.findIndex((d) => d.date === date), value])
-        .filter(([i]) => i >= 0 && base[i] != null && base[i] >= floor)
+        .filter(([i]) => i >= 0 && canAdjust(fc, days[i]))
         .sort((a, b) => a[0] - b[0]);
 
-      for (const [idx, value] of entries) {
+      for (const [idx, value] of entries.filter(([i]) => !targets[ymOf(i)])) {
         // Deler nooit onder de vloer: anders schiet de verhouding naar oneindig.
         const denom = Math.max(adj[idx], floor, 1e-6);
         const raw = value / denom;
         const ratio = clamp(raw, RATIO_MIN, RATIO_MAX);
         if (Math.abs(raw - ratio) > 1e-9) clamped++;
-        firstIdx = Math.min(firstIdx, idx);
         for (let i = idx; i < adj.length; i++) {
-          if (adj[i] == null) continue;
+          if (adj[i] == null || targets[ymOf(i)]) continue;
+          touched[i] = true;
           const decay = Math.exp(-(i - idx) / DECAY_DAYS);
           adj[i] = Math.max(0, adj[i] * (1 + (ratio - 1) * decay));
           // Ook cumulatief begrenzen: losse bijstellingen zijn elk begrensd,
@@ -382,14 +445,169 @@ import KVChart from "./chart.js";
         }
       }
 
+      for (const ym of Object.keys(targets)) {
+        const pinned = new Map(entries.filter(([i]) => ymOf(i) === ym));
+        if (!pinned.size) continue;
+        const month = days.map((_, i) => i).filter((i) => ymOf(i) === ym && base[i] != null);
+        const sum = (list) => list.reduce((acc, i) => acc + adj[i], 0);
+        const total = sum(month);
+        for (const [i, value] of pinned) {
+          adj[i] = round2(Math.max(0, value));
+        }
+        const free = month.filter((i) => !pinned.has(i) && base[i] >= floor && base[i] > 0);
+        const fixed = month.filter((i) => !free.includes(i));
+        // Nooit negatief: vragen de bijstellingen samen meer dan het doel, dan
+        // gaan de andere dagen naar nul en melden we de overschrijding.
+        const factor = free.length ? Math.max(0, total - sum(fixed)) / sum(free) : 0;
+        for (const i of free) adj[i] = round2(adj[i] * factor);
+        let rest = round2(total - sum(month));
+        if (free.length && Math.abs(rest) < 1) {
+          // Afrondingscenten op de grootste vrije dag, zodat het precies klopt.
+          const top = free.reduce((a, i) => (adj[i] > adj[a] ? i : a), free[0]);
+          if (adj[top] + rest >= 0) { adj[top] = round2(adj[top] + rest); rest = 0; }
+        }
+        if (Math.abs(rest) >= 0.01) offTarget[ym] = -rest;
+        for (const i of month) touched[i] = true;
+      }
+
       return {
-        // Alleen vanaf de eerste bijstelling een lijn; daarvoor is er niets
-        // bijgesteld en zou hij de prognoselijn alleen maar overtekenen.
-        values: days.map((d, i) =>
-          i >= firstIdx && base[i] != null ? Math.round(adj[i] * 100) / 100 : null),
+        // Alleen een lijn waar iets is bijgesteld; elders zou hij de
+        // prognoselijn alleen maar overtekenen.
+        values: days.map((_, i) => (touched[i] && base[i] != null ? round2(adj[i]) : null)),
         clamped,
         count: entries.length,
+        offTarget,
       };
+    },
+
+    /* ── Maanddoelen ──────────────────────────────────────────
+       Vooringevuld met wat het model zelf verwacht. null betekent: volg dat
+       voorstel. De marge van het voorstel is de gemeten fout van het model; bij
+       een eigen bedrag kent alleen de gebruiker de onzekerheid, dus dan 0.
+       Eén doel per maand, voor alle scenario's samen: het is het uitgangspunt
+       van de prognose, de scenario's zijn de afwijkingen daarop. */
+    resetTargets() {
+      this.targets = { this: { amount: null, margin: null }, next: { amount: null, margin: null } };
+      for (const slot of TARGET_SLOTS) {
+        $(`#target-${slot}`).value = "";
+        this.targetError(slot, null);
+      }
+    },
+
+    targetError(slot, message) {
+      $(`#target-${slot}-error`).textContent = message || "";
+      $(`#target-${slot}`).invalid = Boolean(message);
+    },
+
+    // Wat er nu geldt: het eigen bedrag, of anders het voorstel van het model.
+    effectiveTarget(slot) {
+      const t = this.targets[slot];
+      const suggestion = (this.suggestions || {})[slot];
+      if (t.amount == null && !suggestion) return null;
+      return {
+        amount: t.amount ?? suggestion.amount,
+        margin: t.margin ?? (t.amount == null ? suggestion.marginPct : 0),
+      };
+    },
+
+    targetPayload() {
+      const out = {};
+      for (const slot of TARGET_SLOTS) {
+        const t = this.effectiveTarget(slot);
+        if (t) out[slot] = t;
+      }
+      return out;
+    },
+
+    targetQuery() {
+      const q = new URLSearchParams();
+      for (const [slot, t] of Object.entries(this.targetPayload())) {
+        const key = slot === "this" ? "This" : "Next";
+        q.set(`target${key}`, t.amount);
+        q.set(`margin${key}`, t.margin);
+      }
+      return q.toString();
+    },
+
+    commitTarget(slot) {
+      const field = $(`#target-${slot}`);
+      const text = String(field.value || "").trim();
+      const t = this.targets[slot];
+      if (!text) {
+        // Leeg: terug naar het voorstel; het veld wordt bij het tekenen gevuld.
+        this.targetError(slot, null);
+        t.amount = null;
+        t.margin = null;
+      } else {
+        const amount = parseAmount(text);
+        const fc = this.lastForecast;
+        const received = fc ? fc.days
+          .filter((d) => (d.date.slice(0, 7) === fc.thisMonth) === (slot === "this"))
+          .reduce((acc, d) => acc + (d.actual || 0), 0) : 0;
+        let error = null;
+        if (amount == null || amount <= 0) error = "Vul een bedrag groter dan nul in, bijvoorbeeld 12.500.000.";
+        else if (amount < round2(received)) {
+          error = `Er is deze maand al ${fmtMoney(received)} ontvangen. Vul een hoger bedrag in.`;
+        }
+        this.targetError(slot, error);
+        // Bij een fout blijft het vorige geldige doel staan; de melding zegt
+        // waarom de grafiek niet meebeweegt.
+        if (error) return;
+        const suggestion = (this.suggestions || {})[slot];
+        const next = suggestion && suggestion.amount === amount ? null : amount;
+        if (next !== t.amount) t.margin = null; // de oude marge hoorde bij het oude bedrag
+        t.amount = next;
+      }
+      this.sharesMessage(null);
+      this.closeEditor();
+      this.render();
+    },
+
+    commitMargin(slot, value) {
+      const margin = clamp(Number(value) || 0, 0, 50);
+      const current = this.effectiveTarget(slot);
+      if (!current || current.margin === margin) return;
+      this.targets[slot].margin = margin;
+      this.render();
+    },
+
+    renderTargetFields(fc) {
+      const nextYm = fc.days[fc.days.length - 1].date.slice(0, 7);
+      for (const [slot, ym] of [["this", fc.thisMonth], ["next", nextYm]]) {
+        $(`#target-${slot}-field`).label = `Maanddoel ${monthLabel(ym)} (€)`;
+        $(`#margin-${slot}-field`).label = `Marge ${monthLabel(ym)} (± %)`;
+        const field = $(`#target-${slot}`);
+        const suggestion = fc.suggestions[slot];
+        const current = this.effectiveTarget(slot);
+        // Een foute invoer laten staan, zodat de gebruiker hem kan verbeteren.
+        if (!field.invalid) field.value = current ? fmtTarget(current.amount) : "";
+        $(`#margin-${slot}`).value = current ? current.margin : 0;
+        $(`#target-${slot}-field`).supportingLabel = !suggestion ? ""
+          : this.targets[slot].amount == null ? "Voorstel van het model"
+          : `Voorstel van het model: ${fmtMoney0(suggestion.amount)}`;
+        field.disabled = !fc.targetSupport.available;
+        $(`#margin-${slot}`).disabled = !fc.targetSupport.available;
+      }
+      if (!fc.targetSupport.available) {
+        $("#target-help").textContent =
+          `Een maanddoel kan vanaf ${fc.targetSupport.monthsNeeded} volledige maanden historie; ` +
+          `deze dataset heeft er ${fc.targetSupport.months}.`;
+      } else {
+        $("#target-help").textContent = TARGET_HELP;
+      }
+    },
+
+    /* Een afwijkende dag wordt gemeld en niet gladgestreken: het kan een echte
+       piek zijn, en juist die dagen kosten geld als ze gemist worden. */
+    renderUnusual(days) {
+      const list = days.filter((d) => d.unusual);
+      $("#unusual-days").innerHTML = list.length
+        ? banner("accent",
+            `${list.length} ${list.length > 1 ? "dagen wijken" : "dag wijkt"} sterk af van het gebruikelijke patroon`,
+            richText(`<ul>${list.map((d) =>
+              `<li>${escapeHtml(dateLabel(d.date))}: ${fmtMoney(d.pred)}, gebruikelijk ${fmtMoney(d.profile)}</li>`
+            ).join("")}</ul>`))
+        : "";
     },
 
     async show() {
@@ -447,23 +665,36 @@ import KVChart from "./chart.js";
     async forecast() {
       const model = this.modelKey;
       const cache = this.cache;
-      if (!cache[model]) {
-        this.skeleton(true);
-        $("#graph-status").textContent = "Prognose berekenen…";
-        try {
-          cache[model] = await api(`api/forecast?model=${model}`);
-        } finally {
-          $("#graph-status").textContent = "";
+      const load = async (key) => {
+        if (!cache[key]) {
+          this.skeleton(true);
+          $("#graph-status").textContent = "Prognose berekenen…";
+          try {
+            cache[key] = await api(`api/forecast?${key}`);
+          } finally {
+            $("#graph-status").textContent = "";
+          }
         }
-      }
-      return cache[model];
+        return cache[key];
+      };
+      // Eerst de basisprognose: die levert het voorstel voor de maanddoelen.
+      const base = await load(`model=${model}`);
+      // Intussen een andere dataset geladen? Dan hoort dit voorstel daar niet bij.
+      if (cache === this.cache) this.suggestions = base.suggestions;
+      const query = this.targetQuery();
+      return query ? load(`model=${model}&${query}`) : base;
     },
 
     async render() {
+      // Twee wijzigingen kort na elkaar: alleen de laatste mag tekenen, anders
+      // kan een trager antwoord het nieuwere doel overschrijven.
+      const seq = ++this.renderSeq;
       let fc;
       try {
         fc = await this.forecast();
+        if (seq !== this.renderSeq) return;
       } catch (err) {
+        if (seq !== this.renderSeq) return;
         this.skeleton(false);
         $("#kpi-row").dataset.state = "error";
         $("#kpi-row").innerHTML = banner("critical", err.message);
@@ -482,15 +713,25 @@ import KVChart from "./chart.js";
       const paths = new Map();
       let clamped = 0;
       for (const s of this.scenarios) {
-        const p = this.computePath(fc.days, s.adjustments, floor);
+        const p = this.computePath(fc, s.adjustments);
         paths.set(s.id, p);
         if (s.id === this.activeId) clamped = p.clamped;
       }
       this.clampedCount = clamped;
+      this.offTarget = Object.keys(paths.get(this.activeId).offTarget).length > 0;
 
       const keep = fc.days.map((d) => showNext || d.date.slice(0, 7) === fc.thisMonth);
       let days = fc.days.filter((_, i) => keep[i]);
       if (!showLastYear) days = days.map((d) => ({ ...d, lastYearActual: null }));
+
+      const hasTarget = Object.keys(fc.targets).length > 0;
+      this.renderTargetFields(fc);
+      $("#toggle-profile").hidden = !hasTarget;
+      $("#chart-hint").textContent = HINT_START + (hasTarget
+        ? "de andere dagen van die maand verdelen het verschil, zodat het maandtotaal gelijk blijft."
+        : "latere dagen bewegen evenredig mee. Weekend- en feestdagen zijn niet bij te stellen.") + HINT_KEYS;
+      this.renderUnusual(days);
+      if (!$("#toggle-profile").checked) days = days.map((d) => ({ ...d, profile: null }));
 
       const chartScenarios = this.scenarios
         .filter((s) => paths.get(s.id).count > 0)
@@ -511,21 +752,28 @@ import KVChart from "./chart.js";
 
       $("#graph-freshness").innerHTML = freshnessBanner(fc);
       // De totalen volgen het actieve scenario; dat moet op de tegel staan,
-      // anders verandert het bedrag zonder dat het label meebeweegt. Een
-      // bijstelling werkt alleen vóóruit, dus alleen de maand van de eerste
-      // bijstelling en de maanden daarna zijn geraakt.
+      // anders verandert het bedrag zonder dat het label meebeweegt. Het pad
+      // heeft alleen waarden in de maanden die door een bijstelling geraakt zijn.
       const s = this.active();
-      const adjusted = Object.keys(s.adjustments)
-        .filter((date) => {
-          const d = fc.days.find((x) => x.date === date);
-          return d && d.pred != null && d.pred >= floor;
-        })
-        .sort();
-      const firstMonth = adjusted.length ? adjusted[0].slice(0, 7) : null;
-      const note = (ym) =>
-        firstMonth && ym >= firstMonth
-          ? `incl. ${activePath.count} bijstelling${activePath.count > 1 ? "en" : ""} · ${s.name}`
-          : null;
+      const note = (ym) => {
+        const target = fc.targets[ym];
+        const off = activePath.offTarget[ym];
+        const parts = [];
+        if (off) {
+          parts.push(`${fmtMoney(Math.abs(off))} ${off > 0 ? "boven" : "onder"} het maanddoel`);
+        } else if (target) {
+          parts.push(`${target.suggested ? "voorstel van het model" : "eigen maanddoel"}${target.marginPct ? `, marge ± ${target.marginPct.toLocaleString("nl-NL")}%` : ""}`);
+        }
+        if (fc.days.some((d, i) => d.date.slice(0, 7) === ym && activePath.values[i] != null)) {
+          // Met een maanddoel staat elke maand op zichzelf; zonder doel werkt
+          // een bijstelling door in de volgende maand en telt hij daar mee.
+          const n = target
+            ? Object.keys(s.adjustments).filter((date) => date.startsWith(ym)).length
+            : activePath.count;
+          parts.push(`incl. ${n} bijstelling${n > 1 ? "en" : ""} · ${s.name}`);
+        }
+        return { text: parts.join(" · "), state: off ? "warning" : null };
+      };
       const nextMonthYm = (fc.days.map((d) => d.date.slice(0, 7))
         .find((ym) => ym !== fc.thisMonth)) || fc.thisMonth;
       this.renderKpis(fc, totThis, totNext, showNext, note(fc.thisMonth), note(nextMonthYm));
@@ -536,14 +784,21 @@ import KVChart from "./chart.js";
       });
       this.renderScenarioTabs(paths);
 
+      const focused = document.activeElement;
+      const chartHadFocus = !focused || focused === document.body || $("#chart").contains(focused);
       const info = KVChart($("#chart"), days, {
         forecastStart: fc.forecastStart,
         thisMonth: fc.thisMonth,
         tooltipEl: $("#chart-tooltip"),
-        dragFloor: floor,
-        ratioMax: RATIO_MAX,
+        isEditable: (d) => canAdjust(fc, d),
+        // Op een dag van (bijna) nul zijn stappen van 1% niets; neem dan een
+        // doorsnee dag. dragFloor is 2% van de mediane dag.
+        stepBase: (d) => (d.pred >= floor && d.pred > 0 ? d.pred : floor * 50 || 1),
+        maxValue: (d) => adjustRange(fc, d)[1],
         scenarios: chartScenarios,
-        focusDate: this.focusDate,
+        // Alleen terugzetten als de focus in de grafiek zat, niet als de
+        // gebruiker intussen in de tabel of de zijbalk werkt.
+        focusDate: chartHadFocus ? this.focusDate : null,
         fmtMoney,
         fmtAxis,
         onAdjust: (date, value) => this.setAdjustment(date, value),
@@ -553,18 +808,24 @@ import KVChart from "./chart.js";
       this.lastInfo = info;
       this.lastForecast = fc;
       this.renderLegend(info, days);
-      this.renderAdjustPanel(fc, floor);
+      this.renderAdjustInfo(fc);
+      this.sharesArgs = [fc, fc.days.map(expected)];
+      this.renderShares();
       if (this.editorDate) this.positionEditor();
 
       // Bij één model staat de naam al bovenaan de zijbalk; niet herhalen.
       const modelPart = (this.models || []).length > 1 ? `Model: ${fc.modelLabel} · ` : "";
       $("#graph-meta").textContent =
-        `${modelPart}prognose vanaf ${dateLabel(fc.forecastStart)} · backtest: laatste 28 dagen`;
+        `${modelPart}prognose vanaf ${dateLabel(fc.forecastStart)} · backtest: ${
+          Object.keys(fc.targets).length === 2 ? "" : "laatste 28 dagen"}${
+          Object.keys(fc.targets).length === 1 ? ", " : ""}${
+          hasTarget ? `verdeling over ${fc.allocationMetrics.months} maanden` : ""}`;
     },
 
     /* ── Bijstellingen muteren ────────────────────────────── */
     setAdjustment(date, value) {
       const s = this.ensureScenario();
+      this.sharesMessage(null);
       s.adjustments[date] = value;
       this.render();
     },
@@ -572,6 +833,7 @@ import KVChart from "./chart.js";
     removeAdjustment(date) {
       const s = this.active();
       if (!s) return;
+      this.sharesMessage(null);
       delete s.adjustments[date];
       if (this.editorDate === date) this.closeEditor();
       this.render();
@@ -602,46 +864,12 @@ import KVChart from "./chart.js";
       $("#btn-del-scenario").disabled = this.scenarios.length <= 1;
     },
 
-    /* ── Lijst met bijstellingen, elk apart te verwijderen ── */
-    renderAdjustPanel(fc, floor) {
+    /* ── Samenvatting van de bijstellingen onder de tabel ── */
+    renderAdjustInfo(fc) {
       const s = this.active();
-      const panel = $("#adjust-panel");
-      if (!s) { panel.hidden = true; return; }
-      const entries = Object.entries(s.adjustments)
-        .map(([date, value]) => {
-          const day = fc.days.find((d) => d.date === date);
-          return day && day.pred != null ? { date, value, base: day.pred } : null;
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.date.localeCompare(b.date));
-
-      panel.hidden = false;
-      // Leeg: nldd-list toont zijn eigen empty-state uit empty-text.
-      $("#adjust-list").innerHTML = entries.map((e) => {
-        const shown = clamp(e.value, RATIO_MIN * e.base, RATIO_MAX * e.base);
-        const pct = e.base ? ((shown - e.base) / e.base) * 100 : 0;
-        return `<nldd-list-item size="sm">
-          ${cell(shortDate(e.date), { width: "5rem" })}
-          <nldd-cell width="full">
-            <span class="kv-adjust-values">
-              <nldd-text size="sm" color="secondary" class="kv-adjust-base">${fmtMoney(e.base)}</nldd-text>
-              <nldd-text size="sm" aria-hidden="true">→</nldd-text>
-              <nldd-text size="sm" weight="bold">${fmtMoney(shown)}</nldd-text>
-            </span>
-          </nldd-cell>
-          ${cell(fmtPct(pct), { align: "right", width: "5rem", color: pct >= 0 ? "success" : "critical" })}
-          <nldd-cell>
-            <span class="kv-adjust-actions">
-            <nldd-button variant="neutral-transparent" size="xs" data-edit="${escapeHtml(e.date)}"
-                         text="Wijzigen"
-                         accessible-label="Bijstelling van ${escapeHtml(dateLabel(e.date))} wijzigen"></nldd-button>
-            <nldd-button variant="critical-transparent" size="xs" data-remove="${escapeHtml(e.date)}"
-                         text="Verwijderen"
-                         accessible-label="Bijstelling van ${escapeHtml(dateLabel(e.date))} verwijderen"></nldd-button>
-            </span>
-          </nldd-cell>
-        </nldd-list-item>`;
-      }).join("");
+      const entries = Object.keys(s.adjustments)
+        .map((date) => fc.days.find((d) => d.date === date))
+        .filter((d) => d && d.pred != null);
 
       const n = entries.length;
       const clampNote = this.clampedCount
@@ -649,8 +877,14 @@ import KVChart from "./chart.js";
            tot maximaal ${fmtFactor(RATIO_MAX)}× of minimaal ${fmtFactor(RATIO_MIN)}× de modelprognose.`
         : "";
       $("#adjust-info").innerHTML = n
-        ? `<strong>${n} bijstelling${n > 1 ? "en" : ""}</strong> in dit scenario — latere dagen
-           bewegen evenredig mee.${clampNote}`
+        ? `<strong>${n} bijstelling${n > 1 ? "en" : ""}</strong> in dit scenario — ${
+             this.offTarget
+               ? "het maanddoel wordt niet gehaald of overschreden; pas een bijstelling of het doel aan."
+             : entries.every((d) => fc.targets[d.date.slice(0, 7)])
+               ? "de andere dagen verdelen het verschil binnen het maanddoel."
+               : entries.some((d) => fc.targets[d.date.slice(0, 7)])
+                 ? "latere dagen bewegen mee; in een maand met een maanddoel verdelen de andere dagen het verschil."
+                 : "latere dagen bewegen evenredig mee."}${clampNote}`
         : "";
       $("#btn-reset-adjust").hidden = n === 0;
     },
@@ -662,15 +896,16 @@ import KVChart from "./chart.js";
       if (!day || day.pred == null) return;
       const s = this.ensureScenario();
       this.editorDate = date;
+      const [low, high] = adjustRange(forecast, day);
 
       const current = s.adjustments[date] != null ? s.adjustments[date] : day.pred;
       $("#editor-title").textContent = dateLabel(date);
       $("#editor-base").innerHTML =
         `Modelprognose: <strong>${fmtMoney(day.pred)}</strong><br>
-         Toegestaan: ${fmtMoney(RATIO_MIN * day.pred)} – ${fmtMoney(RATIO_MAX * day.pred)}`;
+         Toegestaan: ${fmtMoney(low)} – ${fmtMoney(high)}`;
       const input = $("#editor-value");
-      input.min = Math.round(RATIO_MIN * day.pred * 100) / 100;
-      input.max = Math.round(RATIO_MAX * day.pred * 100) / 100;
+      input.min = round2(low);
+      input.max = round2(high);
       // Stap fijn genoeg om centen te kunnen zetten, ook bij grote bedragen.
       input.step = 0.01;
       input.value = Math.round(current * 100) / 100;
@@ -714,7 +949,8 @@ import KVChart from "./chart.js";
       const el = $("#editor-delta");
       if (!isFinite(value)) { el.textContent = ""; return; }
       const pct = day.pred ? ((value - day.pred) / day.pred) * 100 : 0;
-      const outside = value < RATIO_MIN * day.pred - 1e-9 || value > RATIO_MAX * day.pred + 1e-9;
+      const [low, high] = adjustRange(fc, day);
+      const outside = value < low - 0.005 || value > high + 0.005;
       el.textContent = outside
         ? `${fmtPct(pct)} — buiten bereik, wordt begrensd`
         : `${fmtPct(pct)} t.o.v. de modelprognose`;
@@ -761,12 +997,11 @@ import KVChart from "./chart.js";
     async exportAs(fmt) {
       const status = $("#export-status");
       const fc = this.lastForecast || (await this.forecast());
-      const floor = fc.dragFloor || 0;
       status.textContent = "Bestand maken…";
       try {
         const scenarios = this.scenarios
           .map((s) => {
-            const { values, count } = this.computePath(fc.days, s.adjustments, floor);
+            const { values, count } = this.computePath(fc, s.adjustments);
             if (!count) return null;
             const path = {};
             fc.days.forEach((d, i) => { if (values[i] != null) path[d.date] = values[i]; });
@@ -777,7 +1012,7 @@ import KVChart from "./chart.js";
         const res = await fetch("api/export", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ format: fmt, model: fc.model, scenarios }),
+          body: JSON.stringify({ format: fmt, model: fc.model, targets: this.targetPayload(), scenarios }),
         });
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));
@@ -801,8 +1036,12 @@ import KVChart from "./chart.js";
     },
 
     renderKpis(fc, totThis, totNext, showNext, noteThis, noteNext) {
-      const cov = fc.metrics.coverage_pct;
-      const target = fc.metrics.coverage_target;
+      // Hebben beide maanden een doel, dan komt de hele band uit het
+      // verdeelmodel en hoort daar ook de bijbehorende meting bij.
+      const a = fc.allocationMetrics;
+      const m = Object.keys(fc.targets).length === 2 ? a : fc.metrics;
+      const cov = m.coverage_pct;
+      const target = m.coverage_target;
       // Een band van 80% hoort ~80% van de dagen te bevatten. Te laag betekent
       // overmoedig, te hoog betekent nutteloos breed. Beide zijn geen succes.
       const off = cov - target;
@@ -812,11 +1051,16 @@ import KVChart from "./chart.js";
         : off < 0 ? "band te smal — model is overmoedig" : "band te breed — weinig informatief";
 
       const kpis = [
-        { label: `Verwacht — ${monthLabel(fc.thisMonth)}`, value: fmtMoney0(totThis), note: noteThis },
+        { label: `Verwacht — ${monthLabel(fc.thisMonth)}`, value: fmtMoney0(totThis), note: noteThis.text, state: noteThis.state },
         ...(showNext
-          ? [{ label: "Verwacht — volgende maand", value: fmtMoney0(totNext), note: noteNext }]
+          ? [{ label: "Verwacht — volgende maand", value: fmtMoney0(totNext), note: noteNext.text, state: noteNext.state }]
           : []),
         { label: `Binnen band (doel: ${target}%)`, value: `${cov}%`, note: covNote, state },
+        ...(a ? [{
+          label: "Verdeling op de juiste dag",
+          value: fmtShare(100 - a.misplaced_pct),
+          note: `backtest over ${a.months} maanden; gebruikelijk patroon: ${fmtShare(100 - a.misplaced_profile_pct)}`,
+        }] : []),
       ];
       $("#kpi-row").innerHTML = kpis.map((k) => card(`
         <nldd-text size="sm" color="secondary">${escapeHtml(k.label)}</nldd-text>
@@ -856,6 +1100,153 @@ import KVChart from "./chart.js";
           de weekdagen gelijk lopen en beide periodes evenveel werk- en weekenddagen bevatten.
         </nldd-text>
       </nldd-container>`;
+    },
+
+    /* ── Dagen in dit scenario ────────────────────────────────
+       Eén tabel om te zien én te wijzigen: bedrag en aandeel per dag, volgens
+       het actieve scenario. De noemer is het maandtotaal zoals het op de tegel
+       staat, dus de aandelen zijn samen altijd 100%.
+
+       Een aandeel is alleen in te vullen als er een maanddoel is. Zonder doel
+       verschuift het totaal met elke bijstelling mee, en dan zou het ingevulde
+       percentage na toepassen niet meer kloppen. */
+    renderShares() {
+      const [fc, values] = this.sharesArgs;
+      const s = this.active();
+      const months = [...new Set(fc.days.map((d) => d.date.slice(0, 7)))];
+      if (this.sharesMonths !== months.join()) {
+        this.sharesMonths = months.join();
+        fillSelect("shares-month", months.map((m) => [m, monthLabel(m)]), months[0], () => {
+          this.sharesMessage(null);
+          this.renderShares();
+        });
+      }
+      const ym = $("#shares-month").value;
+      const target = fc.targets[ym];
+      const editable = (d) => canAdjust(fc, d);
+      const rows = fc.days
+        .map((d, i) => ({ d, value: values[i] ?? 0 }))
+        .filter((row) => row.d.date.startsWith(ym));
+      const total = rows.reduce((acc, row) => acc + row.value, 0);
+      this.sharesTotal = total;
+      const share = (v) => (total > 0 ? (100 * v) / total : 0);
+
+      /* Alleen opnieuw opbouwen als de vorm verandert (ander scenario, andere
+         maand of dataset, doel erbij of eraf). Anders de waarden ter plekke bijwerken: rijen
+         vervangen zou bij Tab de focus uit het volgende veld slaan. */
+      const table = $("#shares-table");
+      const shape = [this.activeId, Boolean(target), ...rows.map(({ d }) => d.date + editable(d) + (d.actual != null))].join();
+      if (this.sharesShape !== shape) {
+        this.sharesShape = shape;
+        for (const row of table.querySelectorAll("nldd-table-row:not([slot])")) row.remove();
+        table.insertAdjacentHTML("beforeend",
+          rows.map(({ d }) => this.shareRow(d, editable(d), Boolean(target))).join(""));
+      }
+
+      let running = 0;
+      const rowEls = table.querySelectorAll("nldd-table-row:not([slot])");
+      rows.forEach(({ d, value }, i) => {
+        running += value;
+        const pinned = s.adjustments[d.date] != null && editable(d);
+        const set = (key, text) => {
+          const el = rowEls[i].querySelector(`[data-col="${key}"]`);
+          if (el.localName !== "nldd-text-field") { el.setAttribute("text", text); return; }
+          el.dataset.shown = text;
+          // Niet over een half getypte waarde heen schrijven.
+          if (el.dataset.dirty) return;
+          el.value = text;
+          el.invalid = false;
+        };
+        set("model", d.actual != null ? "–" : fmtMoney(d.pred));
+        set("amount", fmtAmount(value));
+        set("share", fmtShare1(share(value)));
+        set("running", fmtShare1(share(running)));
+        rowEls[i].querySelector("[data-pinned]").hidden = !pinned;
+      });
+
+      const basis = target && !this.offTarget
+        ? `${target.suggested ? "het voorgestelde maandtotaal" : "het maanddoel"} van ${fmtMoney(total)}`
+        : `het verwachte maandtotaal van ${fmtMoney(total)}`;
+      $("#shares-summary").textContent =
+        `Percentages van ${basis}. ` + (target
+          ? "Pas een bedrag of percentage aan; de andere dagen verdelen het verschil. "
+          : "Pas een bedrag aan; latere dagen bewegen mee. Met een maanddoel kun je ook percentages invullen. ") +
+        "Maak een veld leeg om terug te gaan naar het model.";
+    },
+
+    shareRow(d, canEdit, canEditShare) {
+      const names = ["zo", "ma", "di", "wo", "do", "vr", "za"];
+      const color = d.weekend || d.holiday ? "secondary" : null;
+      const label = escapeHtml(dateLabel(d.date));
+      const col = (key, hideBelow) =>
+        `<nldd-text-cell data-col="${key}"${color ? ` color="${color}"` : ""}` +
+        `${hideBelow ? ` hide-below="${hideBelow}"` : ""}></nldd-text-cell>`;
+      const field = (key, name) => `<nldd-cell width="full">
+          <nldd-text-field size="sm" keyboard="decimal" autocomplete="off" data-col="${key}"
+                           data-date="${d.date}" accessible-label="${name} ${label}"></nldd-text-field>
+        </nldd-cell>`;
+      const tag = d.holiday
+        ? `<nldd-tag size="sm" color="warning" text="${escapeHtml(d.holiday)}"></nldd-tag>`
+        : d.weekend ? `<nldd-tag size="sm" text="weekend"></nldd-tag>` : "";
+      return `<nldd-table-row>
+        ${cell(shortDate(d.date), { color })}
+        ${cell(names[new Date(d.date).getUTCDay()], { color, hideBelow: "md" })}
+        ${col("model", "md")}
+        ${canEdit ? field("amount", "Bedrag in euro voor") : col("amount")}
+        ${canEdit && canEditShare ? field("share", "Percentage van de maand voor") : col("share")}
+        ${col("running", "md")}
+        <nldd-cell hide-below="md" width="full">
+          <nldd-container layout="wrap" gap="4" vertical-alignment="center">
+            ${tag}
+            ${d.actual != null ? `<nldd-tag size="sm" color="success" text="ontvangen"></nldd-tag>` : ""}
+            <nldd-container layout="row" gap="4" vertical-alignment="center" data-pinned hidden>
+              <nldd-tag size="sm" color="accent" text="bijgesteld"></nldd-tag>
+              <nldd-button variant="neutral-transparent" size="xs" data-remove="${d.date}" text="Herstel"
+                           accessible-label="Bijstelling van ${label} ongedaan maken"></nldd-button>
+            </nldd-container>
+          </nldd-container>
+        </nldd-cell>
+      </nldd-table-row>`;
+    },
+
+    sharesMessage(text) {
+      $("#shares-status").innerHTML = text ? banner("warning", text) : "";
+    },
+
+    commitShare(field) {
+      const { date, col, shown } = field.dataset;
+      const text = String(field.value || "").trim();
+      delete field.dataset.dirty;
+      this.sharesMessage(null);
+      field.invalid = false;
+      if (text === shown) return;
+      if (!text) {
+        field.value = shown; // blijft staan als er niets te herstellen viel
+        this.removeAdjustment(date);
+        return;
+      }
+      const number = parseAmount(text.replace("%", ""));
+      if (number == null || (col === "share" && number > 100)) {
+        field.invalid = true;
+        // Houd de foute invoer staan, zodat de gebruiker hem kan verbeteren.
+        field.dataset.dirty = "1";
+        this.sharesMessage(`${dateLabel(date)}: ${col === "share"
+          ? "vul een percentage tussen 0 en 100 in, bijvoorbeeld 12,5."
+          : "vul een bedrag in, bijvoorbeeld 1.250.000."}`);
+        return;
+      }
+      const wanted = col === "share" ? round2((number / 100) * this.sharesTotal) : number;
+      const day = this.lastForecast.days.find((d) => d.date === date);
+      const [low, high] = adjustRange(this.lastForecast, day);
+      const value = round2(clamp(wanted, low, high));
+      this.setAdjustment(date, value);
+      // Ná het toepassen: elke wijziging wist eerst de vorige melding.
+      if (Math.abs(value - wanted) > 0.01) {
+        this.sharesMessage(`${dateLabel(date)} is begrensd tot ${fmtMoney(value)}: ` +
+          (this.lastForecast.targets[date.slice(0, 7)]
+            ? "één dag kan niet meer zijn dan het maanddoel."
+            : `een bijstelling mag ${fmtFactor(RATIO_MIN)}× tot ${fmtFactor(RATIO_MAX)}× de modelwaarde zijn.`));
+      }
     },
 
     /* De legenda volgt wat er daadwerkelijk getekend is; anders staat er een
@@ -906,8 +1297,11 @@ import KVChart from "./chart.js";
            ${this.purpose(c)}${this.limits(c)}
          </nldd-container>`,
         this.howItWorks(c),
+        this.allocation(c),
+        // Eerst de meting van wat de gebruiker ziet. Het dagmodel toont zijn
+        // eigen band alleen als er te weinig historie is voor een verdeling.
+        ...(c.allocation.metrics ? [this.allocationPerformance(c)] : [this.performance(c)]),
         this.trainingData(c),
-        this.performance(c),
         this.changelog(c),
       ].join("");
     },
@@ -954,13 +1348,17 @@ import KVChart from "./chart.js";
 
     howItWorks(c) {
       const h = c.howItWorks;
-      const band = Math.round((h.quantiles[1] - h.quantiles[0]) * 100);
       return card(`
         ${heading(2, 3, "Hoe het werkt")}
         ${richText(`<p>
           Het model leert uit de eigen historie hoe de ontvangsten samenhangen met de kalender.
-          Er worden drie modellen getraind — voor het midden en voor de onder- en bovengrens —
-          samen de ${band}%-onzekerheidsband.</p>`)}
+          Dat gaat in twee stappen:</p>
+          <ol>
+            <li><strong>Maandtotaal.</strong> Een dagmodel schat de ontvangsten per dag. De som is
+              het voorgestelde maandtotaal, dat de gebruiker kan vervangen door een eigen maanddoel.</li>
+            <li><strong>Verdeling.</strong> Een tweede model bepaalt welk percentage van dat
+              maandtotaal op welke dag valt. Samen is dat altijd 100%.</li>
+          </ol>`)}
 
         ${heading(3, 4, "Instellingen")}
         ${defList(h.hyperparameters.map((p) => [p.name, escapeHtml(p.value)]), "Instellingen van het model")}
@@ -985,7 +1383,7 @@ import KVChart from "./chart.js";
           en de eigen historische reeks.
         </nldd-text>
 
-        ${heading(3, 4, "Nabewerking")}
+        ${heading(3, 4, "Nabewerking van het dagmodel (stap 1)")}
         ${richText(`<ul>${h.postprocessing.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`)}
 
         ${heading(3, 4, "Vergelijking met vorig jaar")}
@@ -1064,6 +1462,48 @@ import KVChart from "./chart.js";
         </nldd-text>`);
     },
 
+    allocation(c) {
+      const a = c.allocation;
+      const m = a.metrics;
+      return card(`
+        ${heading(2, 3, "Verdeling over de dagen (stap 2)")}
+        <nldd-text>${escapeHtml(a.summary)}</nldd-text>
+        ${richText(`<ul>${a.steps.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`)}`);
+    },
+
+    allocationPerformance(c) {
+      const m = c.allocation.metrics;
+      const tile = (label, value, hint) => card(`
+        <nldd-text size="sm" color="secondary">${escapeHtml(label)}</nldd-text>
+        <nldd-text size="lg" weight="bold" class="kv-kpi__value">${escapeHtml(value)}</nldd-text>
+        <nldd-text size="xs" color="secondary">${escapeHtml(hint)}</nldd-text>`, 4);
+      return card(`
+        ${heading(2, 3, "Prestaties")}
+        <nldd-text>
+          Gemeten met een backtest over de laatste ${m.months} volledige maanden. Elke maand is
+          voorspeld met alleen de maanden ervoor.
+        </nldd-text>
+        <div class="kv-kpi-row">
+          ${tile("Fout van het voorgestelde maandtotaal", fmtShare(m.total_error_pct),
+                 "gemiddeld per maand; vervalt als het eigen maanddoel klopt")}
+          ${tile("Maandbedrag op een andere dag dan voorspeld", fmtShare(m.misplaced_pct),
+                 `met alleen het gebruikelijke patroon: ${fmtShare(m.misplaced_profile_pct)}`)}
+          ${tile(`Dagen binnen de band (doel: ${m.coverage_target}%)`, `${m.coverage_pct}%`,
+                 "gemeten met het echte maandtotaal als doel")}
+        </div>
+        ${defList([
+          ["Grootste misser op één dag, gemiddeld per maand (deel van het maandbedrag)", fmtShare(m.worst_day_pct)],
+          ["Grootste verschil in opgetelde stand, gemiddeld per maand", fmtShare(m.cumulative_gap_pct)],
+          ["Marge bij het voorstel (80% van de maanden zat binnen)", `± ${fmtShare(m.total_margin_pct)}`],
+          ["Ontvangsten op feestdagen, volgens de historie", m.holidays_closed ? "nauwelijks" : "ja"],
+        ], "Overige metingen")}
+        <nldd-text size="sm" color="secondary">
+          De twee fouten staan los van elkaar. De verdeling is gemeten met het echte maandtotaal
+          als doel; zit het maanddoel ernaast, dan komt die fout er in de dagbedragen nog bij. De
+          percentages per dag veranderen daar niet door zolang er nog niets ontvangen is.
+        </nldd-text>`);
+    },
+
     changelog(c) {
       return card(`
         ${heading(2, 3, "Versiegeschiedenis")}
@@ -1091,14 +1531,27 @@ import KVChart from "./chart.js";
   // bij het vullen vervangen, dus een listener van tevoren zou meeverdwijnen.
   // nldd-switch-field meldt de nieuwe stand in event.detail.checked; de
   // eigenschap op het element is dan al bijgewerkt.
-  for (const id of ["#toggle-next-month", "#toggle-last-year", "#toggle-totals"]) {
+  for (const id of ["#toggle-next-month", "#toggle-last-year", "#toggle-profile", "#toggle-totals"]) {
     $(id).addEventListener("change", () => graphScreen.render());
+  }
+
+  for (const slot of TARGET_SLOTS) {
+    $(`#target-${slot}`).addEventListener("change", () => graphScreen.commitTarget(slot));
+    // nldd-number-field vuurt geen change na typen, en focusout blijft uit als
+    // Tab naar zijn eigen knoppen gaat. Dus op input, met een korte wachttijd.
+    const margin = $(`#margin-${slot}`);
+    let timer;
+    margin.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => graphScreen.commitMargin(slot, margin.value), 300);
+    });
   }
 
   $("#btn-reset-adjust").addEventListener("click", () => {
     const s = graphScreen.active();
     if (!s) return;
     s.adjustments = {};
+    graphScreen.sharesMessage(null);
     graphScreen.closeEditor();
     graphScreen.render();
   });
@@ -1129,6 +1582,7 @@ import KVChart from "./chart.js";
   $("#scenario-tabs").addEventListener("tabchange", (evt) => {
     const item = evt.detail && evt.detail.item;
     if (!item || !item.dataset.id) return;
+    graphScreen.sharesMessage(null);
     graphScreen.activeId = item.dataset.id;
     graphScreen.closeEditor();
     graphScreen.render();
@@ -1144,11 +1598,28 @@ import KVChart from "./chart.js";
   // Tabtellers kloppen weer zodra het veld verlaten wordt.
   $("#scenario-name").addEventListener("change", () => graphScreen.render());
 
-  $("#adjust-list").addEventListener("click", (evt) => {
+  $("#shares-table").addEventListener("click", (evt) => {
     const remove = evt.target.closest("[data-remove]");
-    if (remove) { graphScreen.removeAdjustment(remove.dataset.remove); return; }
-    const edit = evt.target.closest("[data-edit]");
-    if (edit) graphScreen.openEditor(edit.dataset.edit);
+    if (!remove) return;
+    graphScreen.sharesMessage(null);
+    // De knop verdwijnt na herstel; zet de focus op het veld van die dag.
+    const field = $(`#shares-table nldd-text-field[data-col="amount"][data-date="${remove.dataset.remove}"]`);
+    if (field) field.focus();
+    graphScreen.removeAdjustment(remove.dataset.remove);
+  });
+  $("#shares-table").addEventListener("input", (evt) => {
+    if (evt.target.dataset.date) evt.target.dataset.dirty = "1";
+  });
+  $("#shares-table").addEventListener("change", (evt) => {
+    if (evt.target.dataset.date) graphScreen.commitShare(evt.target);
+  });
+  $("#shares-table").addEventListener("keydown", (evt) => {
+    const field = evt.target;
+    if (evt.key !== "Escape" || !field.dataset.date) return;
+    delete field.dataset.dirty;
+    field.value = field.dataset.shown;
+    field.invalid = false;
+    graphScreen.sharesMessage(null);
   });
 
   /* Exacte invoer */

@@ -82,8 +82,12 @@ class _SeasonalMean:
         return np.array([float(self.table.get(k, self.fallback)) for k in keys])
 
 
-def _fit_predict(model_key: str, train_dates, y_train, pred_dates):
-    """Retourneert (pred, lo, hi) voor pred_dates."""
+def _fit_predict(model_key: str, train_dates, y_train, pred_dates, bands: bool = True):
+    """Retourneert (pred, lo, hi) voor pred_dates.
+
+    Met bands=False traint Gradient Boosting alleen het midden (drie keer zo
+    snel) en zijn lo en hi betekenisloos.
+    """
     x_train = make_features(train_dates)
     x_pred = make_features(pred_dates)
     # De trend-feature moet vanaf hetzelfde nulpunt tellen als de trainingsset.
@@ -92,6 +96,9 @@ def _fit_predict(model_key: str, train_dates, y_train, pred_dates):
     if model_key == "gbr":
         preds = {}
         for name, alpha in (("mid", 0.5), ("lo", Q_LO), ("hi", Q_HI)):
+            if not bands and name != "mid":
+                preds[name] = preds["mid"]
+                continue
             m = GradientBoostingRegressor(loss="quantile", alpha=alpha, n_estimators=200, max_depth=3, random_state=0)
             m.fit(x_train, y_train)
             preds[name] = m.predict(x_pred)

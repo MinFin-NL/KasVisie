@@ -33,6 +33,9 @@ BASE_COLUMNS = [
     "Verwacht (basis)",
 ]
 
+# Alleen in het bestand als er een maanddoel is opgegeven.
+TARGET_COLUMNS = ["Maanddoel", "Gebruikelijk patroon"]
+
 
 class ExportError(ValueError):
     """Ongeldige exportaanvraag."""
@@ -85,6 +88,7 @@ def clean_scenarios(raw, valid_dates: set[str]) -> list[dict]:
 
 def build_table(forecast: dict, scenarios: list[dict]) -> pd.DataFrame:
     """Bouwt de exporttabel: dagregels plus één kolom per scenario."""
+    targets = forecast.get("targets") or {}
     rows = []
     for day in forecast["days"]:
         iso = day["date"]
@@ -107,13 +111,25 @@ def build_table(forecast: dict, scenarios: list[dict]) -> pd.DataFrame:
             # anders de modelprognose.
             "Verwacht (basis)": actual if actual is not None else pred,
         }
+        if targets:
+            # In het dagblad zelf: de CSV heeft geen toelichtingsblad, en zonder
+            # doel erbij is niet te zien dat het niveau een aanname is.
+            row["Maanddoel"] = (targets.get(iso[:7]) or {}).get("amount")
+            row["Gebruikelijk patroon"] = day.get("profile")
         for sc in scenarios:
             # Een scenario verandert niets aan al gerealiseerde dagen.
             row[sc["name"]] = actual if actual is not None else sc["path"].get(iso, pred)
         rows.append(row)
 
-    columns = BASE_COLUMNS + [sc["name"] for sc in scenarios]
-    return pd.DataFrame(rows, columns=columns)
+    columns = BASE_COLUMNS + (TARGET_COLUMNS if targets else []) + [sc["name"] for sc in scenarios]
+    table = pd.DataFrame(rows, columns=columns)
+    # Aandeel van elke dag in zijn maand; per reeks samen 100%.
+    month = table["Datum"].str[:7]
+    for col in ["Verwacht (basis)"] + [sc["name"] for sc in scenarios]:
+        values = pd.to_numeric(table[col]).fillna(0.0)
+        total = values.groupby(month).transform("sum")
+        table[f"{col} - % van maand"] = (100 * values / total.where(total > 0)).fillna(0.0).round(2)
+    return table
 
 
 def _totals(table: pd.DataFrame, forecast: dict, scenarios: list[dict]) -> pd.DataFrame:
@@ -138,6 +154,22 @@ def _totals(table: pd.DataFrame, forecast: dict, scenarios: list[dict]) -> pd.Da
 
 def _meta_rows(forecast: dict, scenarios: list[dict]) -> list[tuple[str, str]]:
     m = forecast.get("metrics", {})
+    a = forecast.get("allocationMetrics") or {}
+    targets = forecast.get("targets") or {}
+    target_rows = [
+        (f"Maanddoel {ym}",
+         f"{t['amount']:.2f} ({'voorstel van het model' if t['suggested'] else 'opgegeven door de gebruiker'}; marge ±{t['marginPct']:g}%; "
+         f"al ontvangen {t['received']:.2f})")
+        for ym, t in sorted(targets.items())
+    ]
+    if targets:
+        target_rows += [
+            ("Backtest verdeling",
+             f"gemiddeld {a.get('misplaced_pct', '-')}% van het maandbedrag op een andere dag, "
+             f"over {a.get('months', '-')} maanden"),
+            ("Backtest verdeling: binnen band",
+             f"{a.get('coverage_pct', '-')}% (doel {a.get('coverage_target', '-')}%)"),
+        ]
     return [
         ("Bestand", "KasVisie - kasprognose"),
         ("Model", forecast.get("modelLabel", "")),
@@ -152,8 +184,9 @@ def _meta_rows(forecast: dict, scenarios: list[dict]) -> list[tuple[str, str]]:
         ("Vergelijking vorig jaar",
          f"{forecast.get('lastYearLagDays', 364)} dagen eerder (52 weken), zodat de weekdag "
          "gelijk blijft; niet dezelfde kalenderdatum"),
-        ("Backtest: binnen band", f"{m.get('coverage_pct', '-')}% (doel {m.get('coverage_target', '-')}%)"),
-        ("Backtest: pinball-loss", str(m.get("pinball", "-"))),
+        *target_rows,
+        ("Backtest dagmodel (laatste 28 dagen): binnen band", f"{m.get('coverage_pct', '-')}% (doel {m.get('coverage_target', '-')}%)"),
+        ("Backtest dagmodel (laatste 28 dagen): pinball-loss", str(m.get("pinball", "-"))),
         ("Aantal scenario's", str(len(scenarios))),
         ("Let op", "Prognoses zijn schattingen; bijgestelde reeksen bevatten handmatige aannames."),
     ]

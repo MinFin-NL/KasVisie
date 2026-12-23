@@ -20,7 +20,7 @@
         <nldd-status-bar
           variant="warning"
           text="Dit is een bètaversie van dit hulpmiddel. Vragen of feedback? innovatiemanagamentfinancien@minfin.nl"
-          href="mailto:innovatiemanagamentfinancien@minfin.nl">
+          href="mailto:innovatiemanagementfinancien@minfin.nl">
         </nldd-status-bar>
         <nldd-top-navigation-bar
           logo-title="Ministerie van Financiën"
@@ -161,37 +161,49 @@
                   </div>
                 </div>
 
-                <nldd-text size="sm" color="secondary" class="kv-hint">
-                  Klik een prognosepunt aan voor een exacte waarde, of sleep het omhoog of omlaag voor een
-                  snelle schatting; latere dagen bewegen evenredig mee. Met het toetsenbord: Tab naar een punt,
-                  pijltjes voor stappen van 1% (Shift: 10%), Enter voor exacte invoer, Delete om te wissen.
-                  Weekend- en feestdagen zijn niet bij te stellen.
-                </nldd-text>
+                <div id="unusual-days"></div>
 
-                <nldd-box id="adjust-panel" background="tinted" hidden>
-                  <nldd-container padding="16" gap="16">
-                    <div class="kv-adjust-panel__head">
-                      <nldd-form-field label="Scenarionaam" class="kv-field--inline">
-                        <nldd-text-field id="scenario-name" size="sm"></nldd-text-field>
-                      </nldd-form-field>
-                      <nldd-button-group orientation="horizontal" size="sm">
-                        <nldd-button id="btn-dup-scenario" variant="secondary" size="sm"
-                                     text="Dupliceren"></nldd-button>
-                        <nldd-button id="btn-del-scenario" variant="secondary" size="sm"
-                                     text="Scenario verwijderen"></nldd-button>
-                      </nldd-button-group>
-                    </div>
-                    <nldd-list id="adjust-list" variant="box-base" dividers="always"
-                               accessible-label="Bijstellingen in dit scenario"
-                               empty-text="Nog geen bijstellingen in dit scenario"
-                               empty-supporting-text="Klik een prognosepunt aan om er een toe te voegen."></nldd-list>
-                    <div class="kv-adjust-panel__foot">
-                      <nldd-text id="adjust-info" size="sm" color="secondary"></nldd-text>
-                      <nldd-button id="btn-reset-adjust" variant="secondary" size="sm"
-                                   text="Alle bijstellingen wissen" hidden></nldd-button>
-                    </div>
-                  </nldd-container>
-                </nldd-box>
+                <nldd-text id="chart-hint" size="sm" color="secondary" class="kv-hint"></nldd-text>
+
+                <nldd-divider></nldd-divider>
+
+                <nldd-title size="4"><h2>Dagen in dit scenario</h2></nldd-title>
+                <div class="kv-adjust-panel__head">
+                  <nldd-form-field label="Scenarionaam" class="kv-field--inline">
+                    <nldd-text-field id="scenario-name" size="sm"></nldd-text-field>
+                  </nldd-form-field>
+                  <nldd-form-field label="Maand" class="kv-field--inline">
+                    <nldd-dropdown size="sm">
+                      <select id="shares-month"></select>
+                    </nldd-dropdown>
+                  </nldd-form-field>
+                  <nldd-button-group orientation="horizontal" size="sm">
+                    <nldd-button id="btn-dup-scenario" variant="secondary" size="sm"
+                                 text="Dupliceren"></nldd-button>
+                    <nldd-button id="btn-del-scenario" variant="secondary" size="sm"
+                                 text="Scenario verwijderen"></nldd-button>
+                  </nldd-button-group>
+                </div>
+                <nldd-text id="shares-summary" size="sm" color="secondary"></nldd-text>
+                <div id="shares-status" role="status"></div>
+                <nldd-table id="shares-table" accessible-label="Bedrag en aandeel per dag in dit scenario"
+                            columns="68px 44px minmax(96px, 1fr) minmax(116px, 1fr) 92px 84px minmax(180px, 1.6fr)"
+                            sm-columns="72px minmax(100px, 1fr) 84px">
+                  <nldd-table-row slot="header">
+                    <nldd-text-cell text="Datum"></nldd-text-cell>
+                    <nldd-text-cell text="Dag" hide-below="md"></nldd-text-cell>
+                    <nldd-text-cell text="Model" hide-below="md"></nldd-text-cell>
+                    <nldd-text-cell text="Bedrag (€)"></nldd-text-cell>
+                    <nldd-text-cell text="% maand"></nldd-text-cell>
+                    <nldd-text-cell text="Opgeteld" hide-below="md"></nldd-text-cell>
+                    <nldd-text-cell text="Bijzonderheid" hide-below="md"></nldd-text-cell>
+                  </nldd-table-row>
+                </nldd-table>
+                <div class="kv-adjust-panel__foot">
+                  <nldd-text id="adjust-info" size="sm" color="secondary"></nldd-text>
+                  <nldd-button id="btn-reset-adjust" variant="secondary" size="sm"
+                               text="Alle bijstellingen wissen" hidden></nldd-button>
+                </div>
               </nldd-container>
             </nldd-card>
 
@@ -204,6 +216,7 @@
                     <nldd-dropdown size="sm">
                       <select id="model-select"></select>
                     </nldd-dropdown>
+
                   </nldd-form-field>
                   <div id="model-static-wrapper" hidden>
                     <nldd-text size="xs" color="secondary">Model</nldd-text>
@@ -212,6 +225,30 @@
                   <nldd-text id="model-description" size="xs" color="secondary"
                              class="kv-field-help"></nldd-text>
                 </div>
+
+                <nldd-form-section text="Maanddoel">
+                  <nldd-container layout="stack" gap="16">
+                    <nldd-text id="target-help" size="xs" color="secondary"></nldd-text>
+                    <nldd-form-field id="target-this-field" label="Maanddoel deze maand (€)">
+                      <nldd-text-field id="target-this" size="sm" keyboard="decimal" autocomplete="off"
+                                       error-message="target-this-error"></nldd-text-field>
+                      <nldd-form-field-error-text id="target-this-error"></nldd-form-field-error-text>
+                    </nldd-form-field>
+                    <nldd-form-field id="margin-this-field" label="Marge deze maand (± %)">
+                      <nldd-number-field id="margin-this" size="sm" min="0" max="50" step="1" value="0"
+                                         width="full"></nldd-number-field>
+                    </nldd-form-field>
+                    <nldd-form-field id="target-next-field" label="Maanddoel volgende maand (€)">
+                      <nldd-text-field id="target-next" size="sm" keyboard="decimal" autocomplete="off"
+                                       error-message="target-next-error"></nldd-text-field>
+                      <nldd-form-field-error-text id="target-next-error"></nldd-form-field-error-text>
+                    </nldd-form-field>
+                    <nldd-form-field id="margin-next-field" label="Marge volgende maand (± %)">
+                      <nldd-number-field id="margin-next" size="sm" min="0" max="50" step="1" value="0"
+                                         width="full"></nldd-number-field>
+                    </nldd-form-field>
+                  </nldd-container>
+                </nldd-form-section>
 
                 <nldd-form-section text="Weergave">
                   <nldd-switch-field id="toggle-next-month" label="Volgende maand tonen" checked></nldd-switch-field>
@@ -236,6 +273,7 @@
                       </nldd-popover>
                     </nldd-icon-button>
                   </div>
+                  <nldd-switch-field id="toggle-profile" label="Gebruikelijk patroon" checked hidden></nldd-switch-field>
                   <nldd-switch-field id="toggle-totals" label="Totale volumes &amp; %-verschil"></nldd-switch-field>
                 </nldd-form-section>
 
