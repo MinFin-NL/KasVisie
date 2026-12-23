@@ -28,6 +28,10 @@ variables:
     value: rg-invulhulp-inno-d
   - name: CONTAINER_APP
     value: ca-kasvisie-inno-d
+  - name: KEEP_VERSIONS
+    # Versions to keep for rollback, including the live one. Older revisions and
+    # their images are cleaned up after each deploy.
+    value: 5
 
 stages:
   - stage: Build
@@ -122,13 +126,16 @@ stages:
                 ACR_USER=$(az acr credential show --name "$ACR_NAME" --query username -o tsv)
                 ACR_PASS=$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)
 
+                # Min 0: demo app, so a cold start is fine. Uploads only live in the
+                # app's memory: after ~5 idle minutes the default dataset is back.
+                # Max 1: a second replica would not have the uploaded data.
                 if az containerapp show --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" &>/dev/null; then
                   az containerapp update \
                     --name "$CONTAINER_APP" \
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$IMAGE_NAME:$IMAGE_TAG" \
-                    --min-replicas 1 \
-                    --max-replicas 2
+                    --cpu 0.25 --memory 0.5Gi \
+                    --min-replicas 0 --max-replicas 1
                 else
                   az containerapp create \
                     --name "$CONTAINER_APP" \
@@ -140,8 +147,8 @@ stages:
                     --registry-password "$ACR_PASS" \
                     --ingress external \
                     --target-port 8000 \
-                    --cpu 0.5 --memory 1.0Gi \
-                    --min-replicas 1 --max-replicas 2
+                    --cpu 0.25 --memory 0.5Gi \
+                    --min-replicas 0 --max-replicas 1
                 fi
 
           - task: AzureCLI@2
@@ -192,4 +199,70 @@ stages:
                     --name "$CONTAINER_APP" \
                     --resource-group "$RESOURCE_GROUP" \
                     --rule-name "$rule" 2>/dev/null || true
+                done
+
+          - task: AzureCLI@2
+            displayName: Clean up old revisions and images
+            # The deploy is already done; a failed cleanup is only a warning.
+            continueOnError: true
+            env:
+              IMAGE_NAME: $(IMAGE_NAME)
+              ACR_NAME: $(ACR_NAME)
+              RESOURCE_GROUP: $(RESOURCE_GROUP)
+              CONTAINER_APP: $(CONTAINER_APP)
+              KEEP_VERSIONS: $(KEEP_VERSIONS)
+            inputs:
+              azureSubscription: ccoe-ipf-d-inno-spn-cicd
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                # Revisions can't be deleted one by one; Container Apps drops the
+                # oldest inactive ones above this limit. Set through the API
+                # because the core az CLI has no flag for it.
+                MAX_INACTIVE=$((KEEP_VERSIONS - 1))
+                APP_ID=$(az containerapp show --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" --query id -o tsv)
+                CURRENT=$(az containerapp show --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" \
+                  --query properties.configuration.maxInactiveRevisions -o tsv)
+                if [ "$CURRENT" != "$MAX_INACTIVE" ]; then
+                  az rest --method patch \
+                    --url "https://management.azure.com${APP_ID}?api-version=2025-01-01" \
+                    --body "{\"properties\":{\"configuration\":{\"maxInactiveRevisions\":$MAX_INACTIVE}}}" \
+                    --output none
+                fi
+
+                # Images of the active revision(s) and of the newest KEEP_VERSIONS.
+                IN_USE=$(az containerapp revision list --all \
+                  --name "$CONTAINER_APP" --resource-group "$RESOURCE_GROUP" \
+                  --query "[[?properties.active], reverse(sort_by([], &properties.createdTime))[:$KEEP_VERSIONS]][].properties.template.containers[].image" \
+                  -o tsv)
+                if [ -z "$IN_USE" ]; then
+                  echo "No revisions found; not deleting any images." >&2
+                  exit 1
+                fi
+
+                # Tagged images, newest first. Untagged manifests are Defender scan
+                # reports attached to an image; ACR removes them with that image.
+                IMAGES=$(az acr manifest list-metadata --registry "$ACR_NAME" --name "$IMAGE_NAME" \
+                  --orderby time_desc --query "[?tags].[digest, join(',', tags)]" -o tsv --only-show-errors)
+
+                # Also keep the newest images: a parallel run may have pushed one
+                # that it has not deployed yet.
+                mapfile -t OLD_IMAGES < <(tail -n "+$((KEEP_VERSIONS + 1))" <<< "$IMAGES")
+                for line in "${OLD_IMAGES[@]}"; do
+                  IFS=$'\t' read -r digest tags <<< "$line"
+                  [ -n "$digest" ] || continue
+                  keep=false
+                  for tag in ${tags//,/ }; do
+                    if [ "$tag" = latest ] || grep -qE "/$IMAGE_NAME:$tag\$" <<< "$IN_USE"; then
+                      keep=true
+                    fi
+                  done
+                  if [ "$keep" = true ]; then
+                    echo "Keeping $tags"
+                  else
+                    echo "Deleting $tags"
+                    az acr repository delete --name "$ACR_NAME" --image "$IMAGE_NAME@$digest" --yes --output none
+                  fi
                 done
